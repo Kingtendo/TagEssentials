@@ -1,0 +1,8 @@
+calamus-intermediary-gen2/1.8.9/mappings.tiny is the Calamus generation 2
+intermediary mapping for Minecraft 1.8.9, published by OrnitheMC
+(https://github.com/OrnitheMC/calamus) and dedicated to the public domain
+under Creative Commons CC0 1.0 Universal
+(https://creativecommons.org/publicdomain/zero/1.0/).
+
+The file is copied unchanged from the calamus-intermediary-gen2-1.8.9.jar
+artifact that Ornithe-based launchers install.

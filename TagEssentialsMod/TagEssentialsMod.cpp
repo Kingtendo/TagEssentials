@@ -34,6 +34,7 @@
 #include <vector>
 #include <deque>
 #include "LunarMappings.generated.h"
+#include "OrnitheMappings.generated.h"
 #include "resource.h"
 
 #pragma comment(lib, "opengl32.lib")
@@ -127,6 +128,13 @@ constexpr double kRoundEndLeadMaximumSeconds = 0.75;
 constexpr double kBetweenRoundMinimumSeconds = 8.0;
 constexpr double kBetweenRoundMaximumSeconds = 14.0;
 constexpr size_t kRoundTimingSampleLimit = 9;
+// A decimal scoreboard countdown is followed exactly, but only resynced when
+// the overlay drifts past this, so small update jitter does not shake it.
+constexpr double kDecimalTimerResyncToleranceSeconds = 0.10;
+// A server countdown that starts this soon after a round ends is that
+// server's break between rounds (Prime Tag), not the next round.
+constexpr ULONGLONG kServerBreakCountdownStartWindowMs = 2000;
+constexpr double kServerBreakCountdownMinimumSeconds = 3.0;
 constexpr float kAlertVolumeMin = 0.00f;
 constexpr float kAlertVolumeMax = 2.00f;
 constexpr ULONGLONG kChatAlertPollIntervalMs = 75;
@@ -490,6 +498,7 @@ int  g_guiTimerNametagPosition = TIMER_NAMETAG_POSITION_SUFFIX;
 int  g_guiTimerPrefixTntTagPlacement = PREFIX_TNT_TAG_PLACEMENT_BEFORE;
 bool g_guiTimerEditDefaultScoreboard = false;
 bool g_guiTimerCrosshairMode = false;
+bool g_guiTimerShowBetweenRounds = true;
 bool g_guiTimerObsScreenshotsEnabled = false;
 int  g_snaplookKeybind = VK_MENU;
 int  g_snaplookCameraMode = kCameraFront;
@@ -517,6 +526,15 @@ LARGE_INTEGER g_explosionSetAt;
 bool g_timerActive = false;
 double g_timerStartSeconds = -1.0;
 bool g_betweenRoundsTimerActive = false;
+// True while the break between rounds is the server's own countdown rather
+// than the learned duration.
+bool g_serverBreakCountdown = false;
+// True when the last countdown read from the scoreboard had decimals.
+bool g_timerSourceHasDecimals = false;
+double g_lastServerTimerValue = -1.0;
+// Prime Tag ends a round exactly when its countdown reaches zero.
+bool g_primeTagGameActive = false;
+ULONGLONG g_lastPrimeTagContextSeenMs = 0;
 bool g_roundTimerObserved = false;
 ULONGLONG g_betweenRoundsStartedAtMs = 0;
 ULONGLONG g_lastRoundTimerSeenMs = 0;
@@ -539,6 +557,13 @@ ULONGLONG g_lastPublicWinsPrefetchMs = 0;
 ULONGLONG g_lastTimerNametagUpdateMs = 0;
 ULONGLONG g_lastDefaultScoreboardTimerUpdateMs = 0;
 bool g_lastDefaultScoreboardBetweenRounds = false;
+
+// The overlay, crosshair mode and drag handling share this check, so hiding
+// the between-round countdown also gives the crosshair back between rounds.
+// Round timing keeps running underneath; only the on-screen display changes.
+bool IsOnScreenTimerVisible() {
+    return g_timerActive && (g_guiTimerShowBetweenRounds || !g_betweenRoundsTimerActive);
+}
 
 struct TeamSuffixState {
     std::string basePrefix;
@@ -703,6 +728,7 @@ std::string GetVanillaTabDisplayName(
     const std::string& profileName);
 std::string RestoreMinecraftFormatStateAtEnd(const std::string& value);
 bool IsLunarNamedClient();
+bool IsRemappedClient();
 
 bool IsPerspectiveModuleEnabled() {
     // Lunar already provides Snaplook. Keep the user's saved preference intact
@@ -1217,6 +1243,11 @@ struct PublicWinsLookupRequest {
 std::mutex g_publicWinsMutex;
 std::mutex g_publicWinsLifecycleMutex;
 std::unordered_map<std::string, PublicWinsCacheEntry> g_publicWinsCache;
+// Lowercase API display name -> UUID of the newest entry with that name, kept
+// beside g_publicWinsCache under g_publicWinsMutex. Name lookups run for every
+// nametag, tab row and sidebar line each frame, and the cache holds thousands
+// of players, so they must not walk the whole cache.
+std::unordered_map<std::string, std::string> g_publicWinsNameIndex;
 std::deque<PublicWinsLookupRequest> g_publicWinsQueue;
 std::unordered_set<std::string> g_publicWinsQueuedUuids;
 HANDLE g_publicWinsThreadHandle = nullptr;
@@ -1301,6 +1332,27 @@ bool LoadPublicWinsServerConfig(std::string& serverUrl, std::string& clientToken
     return false;
 }
 
+bool IsNameIndexedPublicWinsEntry(const PublicWinsCacheEntry& entry) {
+    return entry.hasDefinitiveResult && (entry.available || entry.nicked) &&
+        !entry.apiDisplayName.empty();
+}
+
+// Caller holds g_publicWinsMutex. Keeps the newest entry for each name.
+void IndexPublicWinsEntryLocked(const std::string& uuid, const PublicWinsCacheEntry& entry) {
+    if (!IsNameIndexedPublicWinsEntry(entry)) return;
+    std::string& indexedUuid = g_publicWinsNameIndex[ToLowerAscii(entry.apiDisplayName)];
+    if (!indexedUuid.empty() && indexedUuid != uuid) {
+        auto existing = g_publicWinsCache.find(indexedUuid);
+        if (existing != g_publicWinsCache.end() &&
+            IsNameIndexedPublicWinsEntry(existing->second) &&
+            _stricmp(existing->second.apiDisplayName.c_str(), entry.apiDisplayName.c_str()) == 0 &&
+            existing->second.fetchedEpochMs >= entry.fetchedEpochMs) {
+            return;
+        }
+    }
+    indexedUuid = uuid;
+}
+
 void LoadPublicWinsCacheIfNeeded(const std::string& runtimeDir) {
     {
         std::lock_guard<std::mutex> lock(g_publicWinsMutex);
@@ -1343,6 +1395,7 @@ void LoadPublicWinsCacheIfNeeded(const std::string& runtimeDir) {
 
     std::lock_guard<std::mutex> lock(g_publicWinsMutex);
     for (const auto& item : loaded) g_publicWinsCache[item.first] = item.second;
+    for (const auto& item : g_publicWinsCache) IndexPublicWinsEntryLocked(item.first, item.second);
 }
 
 void SavePublicWinsCache() {
@@ -1587,6 +1640,7 @@ DWORD WINAPI PublicWinsWorkerThread(LPVOID) {
                 entry.apiDisplayName = lookup.playerName;
                 entry.fetchedEpochMs = fetchedEpochMs != 0 ? fetchedEpochMs : GetUnixEpochMilliseconds();
                 entry.nextFetchTickMs = nowTickMs + retryDelayMs;
+                IndexPublicWinsEntryLocked(lookup.uuid, entry);
                 persist = true;
             }
             else {
@@ -1758,16 +1812,16 @@ PublicWinsCachedResult GetPublicWinsCachedByPlayerName(
         InterlockedCompareExchange(&g_publicWinsRuntimeEnabled, 0, 0) == 0 ||
         InterlockedCompareExchange(&g_hypixelTntTagGameActive, 0, 0) == 0) return PUBLIC_WINS_CACHED_NONE;
 
+    const std::string nameKey = ToLowerAscii(playerName);
     std::lock_guard<std::mutex> lock(g_publicWinsMutex);
-    const PublicWinsCacheEntry* newest = nullptr;
-    for (const auto& item : g_publicWinsCache) {
-        const PublicWinsCacheEntry& entry = item.second;
-        if (!entry.hasDefinitiveResult || (!entry.available && !entry.nicked) ||
-            _stricmp(entry.apiDisplayName.c_str(), playerName.c_str()) != 0 ||
-            (newest && newest->fetchedEpochMs >= entry.fetchedEpochMs)) continue;
-        newest = &entry;
+    auto indexed = g_publicWinsNameIndex.find(nameKey);
+    if (indexed == g_publicWinsNameIndex.end()) return PUBLIC_WINS_CACHED_NONE;
+    auto found = g_publicWinsCache.find(indexed->second);
+    if (found == g_publicWinsCache.end() || !IsNameIndexedPublicWinsEntry(found->second) ||
+        _stricmp(found->second.apiDisplayName.c_str(), playerName.c_str()) != 0) {
+        return PUBLIC_WINS_CACHED_NONE;
     }
-    if (!newest) return PUBLIC_WINS_CACHED_NONE;
+    const PublicWinsCacheEntry* newest = &found->second;
     if (newest->available) {
         wins = newest->wins;
         return PUBLIC_WINS_CACHED_AVAILABLE;
@@ -2904,6 +2958,7 @@ void SaveToolSettings() {
     f << "timer_edit_default_scoreboard " << (g_guiTimerEditDefaultScoreboard ? 1 : 0) << "\n";
     f << "timer_obs_screenshots " << (g_guiTimerObsScreenshotsEnabled ? 1 : 0) << "\n";
     f << "timer_crosshair_mode " << (g_guiTimerCrosshairMode ? 1 : 0) << "\n";
+    f << "timer_show_between_rounds " << (g_guiTimerShowBetweenRounds ? 1 : 0) << "\n";
     f << "timer_decimal_places " << g_guiTimerDecimalPlaces << "\n";
     for (int number = kTimerNumberMax; number >= kTimerNumberMin; --number) {
         std::uint32_t colour = GetTimerNumberColour(number);
@@ -2983,6 +3038,10 @@ void LoadToolSettings() {
         else if (key == "timer_crosshair_mode") {
             int value = 0;
             if (f >> value) g_guiTimerCrosshairMode = value != 0;
+        }
+        else if (key == "timer_show_between_rounds") {
+            int value = 1;
+            if (f >> value) g_guiTimerShowBetweenRounds = value != 0;
         }
         else if (key == "timer_decimal_places") {
             f >> g_guiTimerDecimalPlaces;
@@ -3115,14 +3174,60 @@ double GetRawDecimalSeconds() {
     return result < 0.0 ? 0.0 : result;
 }
 
+// Hypixel's explosion lands a little before its whole-second countdown reaches
+// zero, so the overlay subtracts a learned lead there. A decimal countdown
+// already shows the exact time, and Prime Tag explodes exactly at zero, so
+// subtracting the lead would put the overlay ahead of the server.
+bool TimerNeedsRoundEndLead() {
+    return !g_timerSourceHasDecimals && !g_primeTagGameActive &&
+        InterlockedCompareExchange(&g_hypixelTntTagGameActive, 0, 0) != 0;
+}
+
 double GetDecimalSeconds() {
     double result = GetRawDecimalSeconds();
     if (result < 0.0) return result;
-    if (!g_betweenRoundsTimerActive &&
-        InterlockedCompareExchange(&g_hypixelTntTagGameActive, 0, 0) != 0) {
+    if (!g_betweenRoundsTimerActive && TimerNeedsRoundEndLead()) {
         result -= g_roundEndLeadSeconds;
     }
     return result < 0.0 ? 0.0 : result;
+}
+
+// Whole seconds the way an integer countdown shows them, so "12.34" counts as
+// 13. Round timing and round-end detection work on this number.
+int GetWholeTimerSeconds(double seconds) {
+    return (int)std::ceil(seconds - 0.0005);
+}
+
+// Sets the overlay countdown from the scoreboard. A whole-second countdown
+// resyncs only when its number changes, because the change marks the start of
+// that second. A decimal countdown carries the exact time, so it resyncs
+// whenever the overlay drifts from it. Drift is only measured when the value
+// changes: a repeated value (between server updates, or the cached server
+// text behind an edited scoreboard line) is older than it looks.
+void SyncTimerToServerValue(
+    double serverSeconds,
+    int wholeSeconds,
+    bool hasDecimals,
+    char colorCode,
+    bool forceResync) {
+    bool resync = forceResync || !g_timerActive || hasDecimals != g_timerSourceHasDecimals;
+    const bool freshValue = serverSeconds != g_lastServerTimerValue;
+    g_lastServerTimerValue = serverSeconds;
+    if (hasDecimals) {
+        const double current = GetRawDecimalSeconds();
+        resync = resync || current < 0.0 ||
+            (freshValue && std::fabs(current - serverSeconds) > kDecimalTimerResyncToleranceSeconds);
+    }
+    else {
+        resync = resync || wholeSeconds != g_explosionSeconds;
+    }
+    g_timerSourceHasDecimals = hasDecimals;
+    g_explosionSeconds = wholeSeconds;
+    if (!resync) return;
+
+    g_timerStartSeconds = hasDecimals ? serverSeconds : (double)wholeSeconds;
+    g_explosionColorCode = colorCode;
+    QueryPerformanceCounter(&g_explosionSetAt);
 }
 
 double AddRoundTimingSample(
@@ -3240,7 +3345,10 @@ void RecordRoundTimingEnd(
     ULONGLONG nowMs,
     double rawRemainingSeconds,
     const char* trigger) {
-    const bool accepted = g_roundTimingActiveStartedMs != 0 &&
+    // Only learn the lead where it is applied; exact servers would pull the
+    // Hypixel estimate towards zero.
+    const bool accepted = TimerNeedsRoundEndLead() &&
+        g_roundTimingActiveStartedMs != 0 &&
         g_roundTimingDescendingTicks >= 2 &&
         std::isfinite(rawRemainingSeconds) &&
         rawRemainingSeconds >= 0.0 &&
@@ -3404,13 +3512,54 @@ ScoreboardJNIContext g_scoreboardJNI;
 enum class MinecraftClientProfile {
     Unknown = 0,
     BadlionObfuscated,
-    LunarNamed
+    LunarNamed,
+    // Fabric clients on Ornithe (One Client): Calamus gen2 intermediary names.
+    OrnitheIntermediary
 };
 
 MinecraftClientProfile g_minecraftClientProfile = MinecraftClientProfile::Unknown;
 
+// Lunar Client specifically: its own nametag pipeline, Snaplook and GUI notes.
 bool IsLunarNamedClient() {
     return g_minecraftClientProfile == MinecraftClientProfile::LunarNamed;
+}
+
+bool IsOrnitheClient() {
+    return g_minecraftClientProfile == MinecraftClientProfile::OrnitheIntermediary;
+}
+
+// Any client whose runtime names differ from the obfuscated names the mod is
+// written against, so lookups and class patches go through a name table.
+bool IsRemappedClient() {
+    return IsLunarNamedClient() || IsOrnitheClient();
+}
+
+template <typename T, size_t N>
+constexpr size_t MappingCount(const T (&)[N]) { return N; }
+
+struct RuntimeNameTables {
+    const ClassNameMapping* classes;
+    size_t classCount;
+    const FieldNameMapping* fields;
+    size_t fieldCount;
+    const MethodNameMapping* methods;
+    size_t methodCount;
+};
+
+const RuntimeNameTables kLunarNameTables = {
+    kLunarClassNameMappings, MappingCount(kLunarClassNameMappings),
+    kLunarFieldNameMappings, MappingCount(kLunarFieldNameMappings),
+    kLunarMethodNameMappings, MappingCount(kLunarMethodNameMappings)
+};
+
+const RuntimeNameTables kOrnitheNameTables = {
+    kOrnitheClassNameMappings, MappingCount(kOrnitheClassNameMappings),
+    kOrnitheFieldNameMappings, MappingCount(kOrnitheFieldNameMappings),
+    kOrnitheMethodNameMappings, MappingCount(kOrnitheMethodNameMappings)
+};
+
+const RuntimeNameTables& GetRuntimeNameTables() {
+    return IsOrnitheClient() ? kOrnitheNameTables : kLunarNameTables;
 }
 
 bool AttachToJVM();
@@ -3464,15 +3613,23 @@ jclass FindLoadedClassBySignature(JNIEnv* env, const char* name) {
 
 const char* FindLunarNamedClass(const char* obfuscatedName) {
     if (!obfuscatedName || !*obfuscatedName) return nullptr;
-    for (const LunarClassNameMapping& entry : kLunarClassNameMappings) {
+    const RuntimeNameTables& tables = GetRuntimeNameTables();
+    for (size_t index = 0; index < tables.classCount; ++index) {
+        const ClassNameMapping& entry = tables.classes[index];
         if (strcmp(entry.obfuscated, obfuscatedName) == 0) return entry.named;
     }
     return nullptr;
 }
 
+// The runtime name of an obfuscated class on this client.
+std::string GetRuntimeClassNameFor(const char* obfuscatedName) {
+    const char* mapped = IsRemappedClient() ? FindLunarNamedClass(obfuscatedName) : nullptr;
+    return mapped ? mapped : (obfuscatedName ? obfuscatedName : "");
+}
+
 std::string TranslateLunarDescriptor(const char* descriptor) {
     if (!descriptor) return "";
-    if (!IsLunarNamedClient()) return descriptor;
+    if (!IsRemappedClient()) return descriptor;
 
     std::string translated;
     const size_t length = strlen(descriptor);
@@ -3522,38 +3679,123 @@ std::string GetRuntimeClassName(jclass targetClass) {
     return result;
 }
 
-const char* FindLunarFieldName(const std::string& runtimeOwner, const char* obfuscatedName) {
+const FieldNameMapping* FindLunarFieldMapping(const std::string& runtimeOwner, const char* obfuscatedName) {
     if (runtimeOwner.empty() || !obfuscatedName) return nullptr;
-    for (const LunarFieldNameMapping& entry : kLunarFieldNameMappings) {
+    const RuntimeNameTables& tables = GetRuntimeNameTables();
+    for (size_t index = 0; index < tables.fieldCount; ++index) {
+        const FieldNameMapping& entry = tables.fields[index];
         if (runtimeOwner == entry.owner && strcmp(entry.obfuscated, obfuscatedName) == 0) {
-            return entry.named;
+            return &entry;
         }
     }
     return nullptr;
 }
 
-const char* FindLunarMethodName(
+const MethodNameMapping* FindLunarMethodMapping(
     const std::string& runtimeOwner,
     const char* obfuscatedName,
     const char* obfuscatedDescriptor) {
     if (runtimeOwner.empty() || !obfuscatedName || !obfuscatedDescriptor) return nullptr;
-    for (const LunarMethodNameMapping& entry : kLunarMethodNameMappings) {
+    const RuntimeNameTables& tables = GetRuntimeNameTables();
+    for (size_t index = 0; index < tables.methodCount; ++index) {
+        const MethodNameMapping& entry = tables.methods[index];
         if (runtimeOwner == entry.owner &&
             strcmp(entry.obfuscated, obfuscatedName) == 0 &&
             strcmp(entry.descriptor, obfuscatedDescriptor) == 0) {
-            return entry.named;
+            return &entry;
         }
     }
     return nullptr;
 }
 
+// Lunar's vanilla profiles use readable MCP member names. Its Forge profiles
+// keep the readable class names but use Forge's SRG member names (func_/field_).
+enum class LunarMemberNaming {
+    Unknown = 0,
+    Mcp,
+    Srg
+};
+
+LunarMemberNaming g_lunarMemberNaming = LunarMemberNaming::Unknown;
+
+// Runtime names to try for one mapped member, most likely first, without
+// duplicates. Without a mapping only the obfuscated name is left to try.
+struct LunarMemberNameCandidates {
+    const char* names[3] = {};
+    size_t count = 0;
+
+    void Add(const char* name) {
+        if (!name || !*name || count >= 3) return;
+        for (size_t index = 0; index < count; ++index) {
+            if (strcmp(names[index], name) == 0) return;
+        }
+        names[count++] = name;
+    }
+
+    bool Contains(const std::string& name) const {
+        for (size_t index = 0; index < count; ++index) {
+            if (name == names[index]) return true;
+        }
+        return false;
+    }
+};
+
+LunarMemberNameCandidates MakeLunarMemberNameCandidates(
+    const char* named,
+    const char* srg,
+    const char* obfuscated,
+    bool includeObfuscated) {
+    LunarMemberNameCandidates candidates;
+    if (g_lunarMemberNaming == LunarMemberNaming::Srg) {
+        candidates.Add(srg);
+        candidates.Add(named);
+    }
+    else {
+        candidates.Add(named);
+        candidates.Add(srg);
+    }
+    if (includeObfuscated || candidates.count == 0) candidates.Add(obfuscated);
+    return candidates;
+}
+
+// Method names a class-file patcher should accept for one vanilla method.
+LunarMemberNameCandidates GetPatchTargetMethodNames(
+    const char* owner,
+    const char* obfuscatedName,
+    const char* obfuscatedDescriptor) {
+    if (!IsRemappedClient()) {
+        LunarMemberNameCandidates candidates;
+        candidates.Add(obfuscatedName);
+        return candidates;
+    }
+    const MethodNameMapping* mapping =
+        FindLunarMethodMapping(owner ? owner : "", obfuscatedName, obfuscatedDescriptor);
+    return MakeLunarMemberNameCandidates(
+        mapping ? mapping->named : nullptr,
+        mapping ? mapping->srg : nullptr,
+        obfuscatedName,
+        false);
+}
+
+// MixinExtras keeps a wrapped original method as "<name>$mixinextras$wrapped$...".
+bool IsMixinExtrasWrappedMethod(
+    const std::string& methodName,
+    const LunarMemberNameCandidates& originalNames) {
+    for (size_t index = 0; index < originalNames.count; ++index) {
+        const std::string prefix = std::string(originalNames.names[index]) + "$mixinextras$wrapped$";
+        if (methodName.rfind(prefix, 0) == 0) return true;
+    }
+    return false;
+}
+
 template <typename Lookup>
-const char* ResolveLunarMemberName(JNIEnv* env, jclass targetClass, Lookup&& lookup) {
-    if (!env || !targetClass || !IsLunarNamedClient()) return nullptr;
+auto ResolveLunarMemberMapping(JNIEnv* env, jclass targetClass, Lookup&& lookup)
+    -> decltype(lookup(std::string())) {
+    if (!env || !targetClass || !IsRemappedClient()) return nullptr;
 
     jclass currentClass = targetClass;
     bool ownsCurrentRef = false;
-    const char* mappedName = nullptr;
+    decltype(lookup(std::string())) mappedName = nullptr;
     while (currentClass) {
         mappedName = lookup(GetRuntimeClassName(currentClass));
         if (mappedName) break;
@@ -3576,92 +3818,107 @@ void ClearLookupException(JNIEnv* env) {
     if (env && env->ExceptionCheck()) env->ExceptionClear();
 }
 
-jfieldID GetFieldIDCompat(JNIEnv* env, jclass targetClass, const char* name, const char* descriptor) {
-    if (!env || !targetClass || !name || !descriptor) return nullptr;
-    if (!IsLunarNamedClient()) return env->GetFieldID(targetClass, name, descriptor);
-
+// Tries each runtime name the member can have on this client: readable MCP,
+// Forge SRG, then the obfuscated name the caller passed.
+template <typename Mapping, typename FindMapping, typename GetId>
+auto GetMemberIDCompat(
+    JNIEnv* env,
+    jclass targetClass,
+    const char* name,
+    const char* descriptor,
+    FindMapping&& findMapping,
+    GetId&& getId) -> decltype(getId(name, descriptor)) {
     const std::string namedDescriptor = TranslateLunarDescriptor(descriptor);
-    const char* namedMember = ResolveLunarMemberName(
-        env,
-        targetClass,
-        [&](const std::string& owner) { return FindLunarFieldName(owner, name); });
-    const char* effectiveName = namedMember ? namedMember : name;
-    jfieldID result = env->GetFieldID(targetClass, effectiveName, namedDescriptor.c_str());
-    if (result && !env->ExceptionCheck()) return result;
-    ClearLookupException(env);
-
-    if (namedMember && strcmp(namedMember, name) != 0) {
-        result = env->GetFieldID(targetClass, name, namedDescriptor.c_str());
+    const Mapping* mapping = ResolveLunarMemberMapping(env, targetClass, findMapping);
+    const LunarMemberNameCandidates candidates = MakeLunarMemberNameCandidates(
+        mapping ? mapping->named : nullptr,
+        mapping ? mapping->srg : nullptr,
+        name,
+        true);
+    for (size_t index = 0; index < candidates.count; ++index) {
+        auto result = getId(candidates.names[index], namedDescriptor.c_str());
         if (result && !env->ExceptionCheck()) return result;
         ClearLookupException(env);
     }
     return nullptr;
+}
+
+jfieldID GetFieldIDCompat(JNIEnv* env, jclass targetClass, const char* name, const char* descriptor) {
+    if (!env || !targetClass || !name || !descriptor) return nullptr;
+    if (!IsRemappedClient()) return env->GetFieldID(targetClass, name, descriptor);
+    return GetMemberIDCompat<FieldNameMapping>(
+        env, targetClass, name, descriptor,
+        [&](const std::string& owner) { return FindLunarFieldMapping(owner, name); },
+        [&](const char* memberName, const char* memberDescriptor) {
+            return env->GetFieldID(targetClass, memberName, memberDescriptor);
+        });
 }
 
 jfieldID GetStaticFieldIDCompat(JNIEnv* env, jclass targetClass, const char* name, const char* descriptor) {
     if (!env || !targetClass || !name || !descriptor) return nullptr;
-    if (!IsLunarNamedClient()) return env->GetStaticFieldID(targetClass, name, descriptor);
-
-    const std::string namedDescriptor = TranslateLunarDescriptor(descriptor);
-    const char* namedMember = ResolveLunarMemberName(
-        env,
-        targetClass,
-        [&](const std::string& owner) { return FindLunarFieldName(owner, name); });
-    const char* effectiveName = namedMember ? namedMember : name;
-    jfieldID result = env->GetStaticFieldID(targetClass, effectiveName, namedDescriptor.c_str());
-    if (result && !env->ExceptionCheck()) return result;
-    ClearLookupException(env);
-
-    if (namedMember && strcmp(namedMember, name) != 0) {
-        result = env->GetStaticFieldID(targetClass, name, namedDescriptor.c_str());
-        if (result && !env->ExceptionCheck()) return result;
-        ClearLookupException(env);
-    }
-    return nullptr;
+    if (!IsRemappedClient()) return env->GetStaticFieldID(targetClass, name, descriptor);
+    return GetMemberIDCompat<FieldNameMapping>(
+        env, targetClass, name, descriptor,
+        [&](const std::string& owner) { return FindLunarFieldMapping(owner, name); },
+        [&](const char* memberName, const char* memberDescriptor) {
+            return env->GetStaticFieldID(targetClass, memberName, memberDescriptor);
+        });
 }
 
 jmethodID GetMethodIDCompat(JNIEnv* env, jclass targetClass, const char* name, const char* descriptor) {
     if (!env || !targetClass || !name || !descriptor) return nullptr;
-    if (!IsLunarNamedClient()) return env->GetMethodID(targetClass, name, descriptor);
-
-    const std::string namedDescriptor = TranslateLunarDescriptor(descriptor);
-    const char* namedMember = ResolveLunarMemberName(
-        env,
-        targetClass,
-        [&](const std::string& owner) { return FindLunarMethodName(owner, name, descriptor); });
-    const char* effectiveName = namedMember ? namedMember : name;
-    jmethodID result = env->GetMethodID(targetClass, effectiveName, namedDescriptor.c_str());
-    if (result && !env->ExceptionCheck()) return result;
-    ClearLookupException(env);
-
-    if (namedMember && strcmp(namedMember, name) != 0) {
-        result = env->GetMethodID(targetClass, name, namedDescriptor.c_str());
-        if (result && !env->ExceptionCheck()) return result;
-        ClearLookupException(env);
-    }
-    return nullptr;
+    if (!IsRemappedClient()) return env->GetMethodID(targetClass, name, descriptor);
+    return GetMemberIDCompat<MethodNameMapping>(
+        env, targetClass, name, descriptor,
+        [&](const std::string& owner) { return FindLunarMethodMapping(owner, name, descriptor); },
+        [&](const char* memberName, const char* memberDescriptor) {
+            return env->GetMethodID(targetClass, memberName, memberDescriptor);
+        });
 }
 
 jmethodID GetStaticMethodIDCompat(JNIEnv* env, jclass targetClass, const char* name, const char* descriptor) {
     if (!env || !targetClass || !name || !descriptor) return nullptr;
-    if (!IsLunarNamedClient()) return env->GetStaticMethodID(targetClass, name, descriptor);
+    if (!IsRemappedClient()) return env->GetStaticMethodID(targetClass, name, descriptor);
+    return GetMemberIDCompat<MethodNameMapping>(
+        env, targetClass, name, descriptor,
+        [&](const std::string& owner) { return FindLunarMethodMapping(owner, name, descriptor); },
+        [&](const char* memberName, const char* memberDescriptor) {
+            return env->GetStaticMethodID(targetClass, memberName, memberDescriptor);
+        });
+}
 
-    const std::string namedDescriptor = TranslateLunarDescriptor(descriptor);
-    const char* namedMember = ResolveLunarMemberName(
-        env,
-        targetClass,
-        [&](const std::string& owner) { return FindLunarMethodName(owner, name, descriptor); });
-    const char* effectiveName = namedMember ? namedMember : name;
-    jmethodID result = env->GetStaticMethodID(targetClass, effectiveName, namedDescriptor.c_str());
-    if (result && !env->ExceptionCheck()) return result;
+// Probes Minecraft.getMinecraft() under both naming schemes to learn which
+// one this Lunar profile uses, so lookups try the right name first.
+LunarMemberNaming DetectLunarMemberNaming(JNIEnv* env, jclass minecraftClass) {
+    if (!env || !minecraftClass) return LunarMemberNaming::Unknown;
+    const char* descriptor = "()Lnet/minecraft/client/Minecraft;";
+    jmethodID srgMethod = env->GetStaticMethodID(minecraftClass, "func_71410_x", descriptor);
     ClearLookupException(env);
+    if (srgMethod) return LunarMemberNaming::Srg;
+    jmethodID mcpMethod = env->GetStaticMethodID(minecraftClass, "getMinecraft", descriptor);
+    ClearLookupException(env);
+    if (mcpMethod) return LunarMemberNaming::Mcp;
+    return LunarMemberNaming::Unknown;
+}
 
-    if (namedMember && strcmp(namedMember, name) != 0) {
-        result = env->GetStaticMethodID(targetClass, name, namedDescriptor.c_str());
-        if (result && !env->ExceptionCheck()) return result;
-        ClearLookupException(env);
+// Ornithe's intermediary name for Minecraft.getMinecraft(), read from the
+// Ornithe table so detection follows a regenerated table.
+const char* FindOrnitheMinecraftGetterName() {
+    for (const MethodNameMapping& entry : kOrnitheMethodNameMappings) {
+        if (strcmp(entry.owner, "net/minecraft/client/Minecraft") == 0 &&
+            strcmp(entry.obfuscated, "A") == 0 &&
+            strcmp(entry.descriptor, "()Lave;") == 0) {
+            return entry.named;
+        }
     }
     return nullptr;
+}
+
+bool HasStaticMethod(JNIEnv* env, jclass targetClass, const char* name, const char* descriptor) {
+    if (!env || !targetClass || !name || !descriptor) return false;
+    jmethodID method = env->GetStaticMethodID(targetClass, name, descriptor);
+    ClearLookupException(env);
+    return method != nullptr;
 }
 
 bool AttachToJVM() {
@@ -3671,16 +3928,32 @@ bool AttachToJVM() {
     result = g_jvm->AttachCurrentThread(reinterpret_cast<void**>(&g_env), nullptr);
     if (result != JNI_OK || !g_env) return false;
 
-    jclass lunarMinecraft = FindLoadedClassBySignature(g_env, "net/minecraft/client/Minecraft");
-    if (lunarMinecraft) {
-        g_minecraftClientProfile = MinecraftClientProfile::LunarNamed;
-        g_env->DeleteLocalRef(lunarMinecraft);
+    // Lunar and Ornithe (One Client) both keep this readable class name; the
+    // name of its static getter tells them apart. Badlion leaves it obfuscated.
+    jclass minecraftClass = FindLoadedClassBySignature(g_env, "net/minecraft/client/Minecraft");
+    if (minecraftClass) {
+        const char* ornitheGetter = FindOrnitheMinecraftGetterName();
+        if (HasStaticMethod(g_env, minecraftClass, ornitheGetter, "()Lnet/minecraft/client/Minecraft;")) {
+            g_minecraftClientProfile = MinecraftClientProfile::OrnitheIntermediary;
+        }
+        else {
+            g_minecraftClientProfile = MinecraftClientProfile::LunarNamed;
+            g_lunarMemberNaming = DetectLunarMemberNaming(g_env, minecraftClass);
+        }
+        g_env->DeleteLocalRef(minecraftClass);
     }
     else {
         g_minecraftClientProfile = MinecraftClientProfile::BadlionObfuscated;
     }
-    DebugLog("Minecraft client profile=%s",
-        IsLunarNamedClient() ? "lunar-named-1.8.9" : "badlion-obfuscated-1.8.9");
+    DebugLog("Minecraft client profile=%s members=%s",
+        IsOrnitheClient() ? "ornithe-intermediary-1.8.9"
+            : IsLunarNamedClient() ? "lunar-named-1.8.9"
+            : "badlion-obfuscated-1.8.9",
+        IsOrnitheClient() ? "intermediary"
+            : !IsLunarNamedClient() ? "obfuscated"
+            : g_lunarMemberNaming == LunarMemberNaming::Srg ? "srg"
+            : g_lunarMemberNaming == LunarMemberNaming::Mcp ? "mcp"
+            : "unknown");
     return true;
 }
 
@@ -3873,7 +4146,7 @@ jclass FindClassViaThreadClassLoaders(JNIEnv* env, const char* name, jobject& ou
 jclass FindClassLoose(JNIEnv* env, const char* name) {
     if (!env || !name) return nullptr;
 
-    if (IsLunarNamedClient()) {
+    if (IsRemappedClient()) {
         const char* namedClass = FindLunarNamedClass(name);
         if (namedClass) name = namedClass;
     }
@@ -4009,6 +4282,43 @@ std::string ExtractSeconds(const std::string& line, char& colorCode) {
     }
 
     return "";
+}
+
+// Reads the countdown from a scoreboard timer line, keeping any decimal part.
+// Prime Tag can show "12.34s"; reading only the whole "12" left the overlay up
+// to a second ahead of the server.
+bool ExtractTimerSeconds(const std::string& line, double& seconds, bool& hasDecimals, char& colorCode) {
+    seconds = -1.0;
+    hasDecimals = false;
+    char lastColor = 'a';
+    for (size_t i = 0; i < line.size(); i++) {
+        if (line[i] == '\xC2' && i + 2 < line.size() && line[i + 1] == '\xA7') {
+            lastColor = line[i + 2]; i += 2; continue;
+        }
+        if (line[i] == '\xA7' && i + 1 < line.size()) {
+            lastColor = line[i + 1]; i++; continue;
+        }
+        if (line[i] < '0' || line[i] > '9') continue;
+
+        colorCode = lastColor;
+        double value = 0.0;
+        while (i < line.size() && line[i] >= '0' && line[i] <= '9') {
+            value = value * 10.0 + (line[i] - '0');
+            ++i;
+        }
+        if (i + 1 < line.size() && line[i] == '.' &&
+            line[i + 1] >= '0' && line[i + 1] <= '9') {
+            hasDecimals = true;
+            double scale = 0.1;
+            for (++i; i < line.size() && line[i] >= '0' && line[i] <= '9'; ++i) {
+                value += (line[i] - '0') * scale;
+                scale *= 0.1;
+            }
+        }
+        seconds = value;
+        return true;
+    }
+    return false;
 }
 
 std::string StripMinecraftFormattingCodes(const std::string& value) {
@@ -6119,21 +6429,27 @@ std::string ReadExplosionTimer(
     bool* outIsLikelyTntTagGame = nullptr,
     bool* outIsHypixelTntTagGame = nullptr,
     int* outRoundNumber = nullptr,
-    std::string* outMapName = nullptr) {
+    std::string* outMapName = nullptr,
+    bool* outIsPrimeTagGame = nullptr) {
     if (outIsLikelyTntTagGame) *outIsLikelyTntTagGame = false;
     if (outIsHypixelTntTagGame) *outIsHypixelTntTagGame = false;
     if (outRoundNumber) *outRoundNumber = -1;
     if (outMapName) outMapName->clear();
+    if (outIsPrimeTagGame) *outIsPrimeTagGame = false;
     if (!g_env || !InitScoreboardJNI()) return "";
     try {
         bool foundVoidTagMarker = false;
         bool foundHypixelTitle = false;
+        // Both Prime Tag sidebar layouts end with discord.gg/primetag; the
+        // Prime layout's title also names it.
+        bool foundPrimeTagMarker = false;
         std::vector<std::string> sidebarTitles = GetSidebarObjectiveDisplayNames();
         for (const std::string& title : sidebarTitles) {
             std::string cleanTitle = TrimAscii(ToLowerAscii(StripMinecraftFormattingCodes(title)));
             if (cleanTitle.find("voidtag") != std::string::npos ||
                 cleanTitle.find("void tag") != std::string::npos) foundVoidTagMarker = true;
             if (cleanTitle.find("tnt tag") != std::string::npos) foundHypixelTitle = true;
+            if (cleanTitle.find("prime tag") != std::string::npos) foundPrimeTagMarker = true;
         }
 
         bool foundExplosionLine = false;
@@ -6159,6 +6475,7 @@ std::string ReadExplosionTimer(
             if (cleanLower.find("voidtag") != std::string::npos ||
                 cleanLower.find("void tag") != std::string::npos) foundVoidTagMarker = true;
             if (cleanLower.find("tnt:") != std::string::npos) foundTntMarker = true;
+            if (cleanLower.find("primetag") != std::string::npos) foundPrimeTagMarker = true;
             if (cleanLower.find("round") != std::string::npos) foundRoundLine = true;
             size_t roundAt = cleanLower.find("round");
             if (roundAt != std::string::npos && detectedRoundNumber <= 0) {
@@ -6250,6 +6567,7 @@ std::string ReadExplosionTimer(
         if (outIsHypixelTntTagGame) *outIsHypixelTntTagGame = foundHypixelMarker;
         if (outRoundNumber) *outRoundNumber = detectedRoundNumber;
         if (outMapName) *outMapName = detectedMapName;
+        if (outIsPrimeTagGame) *outIsPrimeTagGame = foundPrimeTagMarker;
         return timerLine.empty() ? firstExplosionLine : timerLine;
     }
     catch (...) { g_env->ExceptionClear(); }
@@ -8685,7 +9003,7 @@ bool LoadS02PacketChatClassBytes(JNIEnv* env, std::vector<unsigned char>& outByt
     outBytes.clear();
     if (!env || !g_mutedVoiceS02PacketClass) return false;
 
-    if (IsLunarNamedClient()) {
+    if (IsRemappedClient()) {
         return CaptureRuntimeClassBytes(
             env,
             g_mutedVoiceS02PacketClass,
@@ -8739,21 +9057,74 @@ uint16_t AppendClassMethodRefCp(std::vector<unsigned char>& bytes, uint16_t& nex
     return index;
 }
 
+// Returns the first candidate name the class file declares a method under with
+// this descriptor, or an empty string when none of them is declared.
+std::string FindDeclaredClassMethodName(
+    const std::vector<unsigned char>& classBytes,
+    const LunarMemberNameCandidates& candidates,
+    const std::string& descriptor) {
+    size_t offset = 0;
+    uint16_t constantPoolCount = 0;
+    std::vector<std::string> utf8Constants;
+    if (!ReadClassConstantPoolUtf8(classBytes, offset, constantPoolCount, utf8Constants) ||
+        !AdvanceClassBytes(classBytes, offset, 6)) return "";
+
+    uint16_t interfacesCount = 0;
+    if (!ReadClassU2(classBytes, offset, interfacesCount) ||
+        !AdvanceClassBytes(classBytes, offset, (size_t)interfacesCount * 2)) return "";
+
+    uint16_t fieldsCount = 0;
+    if (!ReadClassU2(classBytes, offset, fieldsCount)) return "";
+    for (uint16_t i = 0; i < fieldsCount; ++i) {
+        if (!SkipClassMemberInfo(classBytes, offset)) return "";
+    }
+
+    uint16_t methodsCount = 0;
+    if (!ReadClassU2(classBytes, offset, methodsCount)) return "";
+    std::string bestName;
+    size_t bestRank = candidates.count;
+    for (uint16_t i = 0; i < methodsCount; ++i) {
+        size_t headerOffset = offset;
+        uint16_t accessFlags = 0;
+        uint16_t nameIndex = 0;
+        uint16_t descriptorIndex = 0;
+        if (!ReadClassU2(classBytes, headerOffset, accessFlags) ||
+            !ReadClassU2(classBytes, headerOffset, nameIndex) ||
+            !ReadClassU2(classBytes, headerOffset, descriptorIndex) ||
+            !SkipClassMemberInfo(classBytes, offset)) return "";
+        if (nameIndex >= utf8Constants.size() || descriptorIndex >= utf8Constants.size() ||
+            utf8Constants[descriptorIndex] != descriptor) continue;
+        for (size_t rank = 0; rank < bestRank; ++rank) {
+            if (utf8Constants[nameIndex] == candidates.names[rank]) {
+                bestName = utf8Constants[nameIndex];
+                bestRank = rank;
+                break;
+            }
+        }
+    }
+    return bestName;
+}
+
 bool PatchS02PacketChatProcessMethod(const std::vector<unsigned char>& originalBytes, std::vector<unsigned char>& patchedBytes) {
     patchedBytes = originalBytes;
-    const char* packetOwner = "net/minecraft/network/play/server/S02PacketChat";
-    const char* mappedProcessName = IsLunarNamedClient()
-        ? FindLunarMethodName(packetOwner, "a", "(Lfj;)V")
-        : nullptr;
-    const char* mappedGetterName = IsLunarNamedClient()
-        ? FindLunarMethodName(packetOwner, "a", "()Leu;")
-        : nullptr;
-    const std::string processName = mappedProcessName ? mappedProcessName : "a";
-    const std::string getterName = mappedGetterName ? mappedGetterName : "a";
+    const std::string packetOwnerName = GetRuntimeClassNameFor("fy");
+    const char* packetOwner = packetOwnerName.c_str();
+    const LunarMemberNameCandidates processNames =
+        GetPatchTargetMethodNames(packetOwner, "a", "(Lfj;)V");
     const std::string processDescriptor = TranslateLunarDescriptor("(Lfj;)V");
     const std::string getterDescriptor = TranslateLunarDescriptor("()Leu;");
+    // The new code calls the packet's chat-component getter, so it must use
+    // the name this client actually declares it under.
+    const std::string getterName = FindDeclaredClassMethodName(
+        originalBytes,
+        GetPatchTargetMethodNames(packetOwner, "a", "()Leu;"),
+        getterDescriptor);
+    if (getterName.empty()) {
+        DebugLog("Muted Voice packet filter could not find the fy.a()Leu; getter");
+        return false;
+    }
     const std::string dispatchDescriptor = TranslateLunarDescriptor("(Leu;Lfj;Lfy;)V");
-    const char* mappedPacketClass = IsLunarNamedClient() ? FindLunarNamedClass("fy") : nullptr;
+    const char* mappedPacketClass = IsRemappedClient() ? FindLunarNamedClass("fy") : nullptr;
     const std::string packetClassName = mappedPacketClass ? mappedPacketClass : "fy";
 
     size_t cpOffset = 0;
@@ -8841,7 +9212,7 @@ bool PatchS02PacketChatProcessMethod(const std::vector<unsigned char>& originalB
             const std::string attributeName =
                 attributeNameIndex < utf8Constants.size() ? utf8Constants[(size_t)attributeNameIndex] : std::string();
 
-            if (methodName == processName && descriptor == processDescriptor && attributeName == "Code") {
+            if (processNames.Contains(methodName) && descriptor == processDescriptor && attributeName == "Code") {
                 size_t codeOffset = attributeStart;
                 uint16_t oldMaxStack = 0;
                 uint16_t oldMaxLocals = 0;
@@ -9351,18 +9722,43 @@ std::string DecorateApiTabTextWithPublicWins(const std::string& formatted, bool&
     PublicWinsCachedResult bestResult = PUBLIC_WINS_CACHED_NONE;
     unsigned long long bestFetchedEpochMs = 0;
 
+    // The visible text split into whole username-shaped words, lowercased,
+    // the same way FindFormattedUsernameRange matches a name. Each word is
+    // then one index lookup instead of a search per cached player.
+    std::vector<std::string> words;
     {
-        std::lock_guard<std::mutex> lock(g_publicWinsMutex);
-        for (const auto& item : g_publicWinsCache) {
-            const PublicWinsCacheEntry& entry = item.second;
-            if (!entry.hasDefinitiveResult || (!entry.available && !entry.nicked) ||
-                !IsSafeMinecraftUsername(entry.apiDisplayName)) {
+        std::string word;
+        for (size_t i = 0; i < formatted.size();) {
+            size_t codeLength = 0;
+            if (IsMinecraftFormatCodeAt(formatted, i, codeLength)) {
+                i += codeLength;
                 continue;
             }
+            char ch = formatted[i++];
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_') {
+                word.push_back(ch);
+            }
+            else if (!word.empty()) {
+                words.push_back(word);
+                word.clear();
+            }
+        }
+        if (!word.empty()) words.push_back(word);
+    }
+    if (words.empty()) return formatted;
 
-            size_t nameStart = 0;
-            size_t nameEnd = 0;
-            if (!FindFormattedUsernameRange(formatted, entry.apiDisplayName, nameStart, nameEnd) ||
+    {
+        std::lock_guard<std::mutex> lock(g_publicWinsMutex);
+        for (const std::string& word : words) {
+            auto indexed = g_publicWinsNameIndex.find(word);
+            if (indexed == g_publicWinsNameIndex.end()) continue;
+            auto found = g_publicWinsCache.find(indexed->second);
+            if (found == g_publicWinsCache.end()) continue;
+            const PublicWinsCacheEntry& entry = found->second;
+            if (!IsNameIndexedPublicWinsEntry(entry) ||
+                !IsSafeMinecraftUsername(entry.apiDisplayName) ||
+                ToLowerAscii(entry.apiDisplayName) != word ||
                 entry.fetchedEpochMs < bestFetchedEpochMs) {
                 continue;
             }
@@ -10449,7 +10845,7 @@ std::string GetVanillaTabDisplayName(JNIEnv* env, jobject networkInfo, const std
             if (env->ExceptionCheck()) env->ExceptionClear();
             // getPlayerName is a Badlion extension. A failed Lunar lookup is
             // expensive, so resolve its absence once instead of once per row.
-            if (!IsLunarNamedClient()) {
+            if (!IsRemappedClient()) {
                 g_publicWinsNetworkInfoGetPlayerName = GetMethodIDCompat(
                     env, infoClass, "getPlayerName", "()Ljava/lang/String;");
                 if (env->ExceptionCheck()) env->ExceptionClear();
@@ -10528,9 +10924,15 @@ std::string GetVanillaTabDisplayName(JNIEnv* env, jobject networkInfo, const std
         std::lock_guard<std::mutex> lock(g_nameTagJniMutex);
         teamClass = g_publicWinsScorePlayerTeamClass;
         if (teamClass && !g_publicWinsTeamFormatMethodResolved) {
+            // ScorePlayerTeam.formatPlayerName takes the Team base class (auq),
+            // not ScorePlayerTeam (aul). With the wrong descriptor the lookup
+            // fails, so Lunar tab rows lose the team prefix that carries [IT].
             g_publicWinsTeamFormatPlayerName = GetStaticMethodIDCompat(
-                env, teamClass, "a", "(Laul;Ljava/lang/String;)Ljava/lang/String;");
+                env, teamClass, "a", "(Lauq;Ljava/lang/String;)Ljava/lang/String;");
             if (env->ExceptionCheck()) env->ExceptionClear();
+            if (!g_publicWinsTeamFormatPlayerName) {
+                DebugLog("Public wins tab could not resolve ScorePlayerTeam.formatPlayerName");
+            }
             g_publicWinsTeamFormatMethodResolved = true;
         }
         formatPlayerNameMethod = g_publicWinsTeamFormatPlayerName;
@@ -10633,12 +11035,20 @@ jstring JNICALL PublicWinsTabNameHookDispatch(JNIEnv* env, jclass, jobject netwo
         }
     }
 
+    // Badlion shows the nametag timer in tab through the team suffix it edits.
+    // Lunar's timer is applied at render time instead, so add it to the row here.
+    const bool timerInTab = IsRemappedClient() && g_guiTimerNametagEnabled &&
+        g_timerActive && !g_betweenRoundsTimerActive;
+    if (timerInTab) {
+        result = DecorateNameWithNametagTimer(result, identity.name, GetDecimalSeconds());
+    }
+
     bool changed = result != originalResult;
     if (changed) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 5 || (changed && dispatchNumber <= 20)) {
-        DebugLog("Public wins tab dispatch=%ld player=%s uuidLength=%u cacheHit=%d changed=%d displayLength=%u",
+        DebugLog("Public wins tab dispatch=%ld player=%s uuidLength=%u cacheHit=%d timer=%d changed=%d displayLength=%u",
             dispatchNumber, identity.name.c_str(), (unsigned int)identity.uuid.size(),
-            cacheHit ? 1 : 0, changed ? 1 : 0, (unsigned int)originalResult.size());
+            cacheHit ? 1 : 0, timerInTab ? 1 : 0, changed ? 1 : 0, (unsigned int)originalResult.size());
     }
 
     return MakePatchedDisplayString(env, nullptr, result);
@@ -10878,16 +11288,45 @@ jstring JNICALL PublicWinsRenderedComponentHookDispatch(JNIEnv* env, jclass, job
     return patchedName;
 }
 
+// Remapped clients pass the entity whose label is drawn. This runs for every
+// label every frame, so it looks the player up by UUID instead of scanning the
+// whole wins cache for a name inside the text, which cost most of the frame
+// once the cache held a few lobbies' worth of players.
 jstring JNICALL LunarRenderedComponentHookDispatch(
     JNIEnv* env,
-    jclass helperClass,
+    jclass,
     jobject entity,
     jobject component) {
-    jstring formattedName = PublicWinsRenderedComponentHookDispatch(env, helperClass, component);
-    if (!env || !entity || !formattedName ||
-        !g_guiTimerNametagEnabled || !g_timerActive || g_betweenRoundsTimerActive) {
-        return formattedName;
+    if (!env || !component) return nullptr;
+    LONG dispatchNumber = InterlockedIncrement(&g_publicWinsRenderedNameDispatchCount);
+
+    jmethodID getFormattedTextMethod = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_nameTagJniMutex);
+        if (!g_publicWinsChatComponentGetFormattedText) {
+            jclass componentClass = FindClassLoose(env, "eu");
+            if (componentClass && !env->ExceptionCheck()) {
+                g_publicWinsChatComponentGetFormattedText = GetMethodIDCompat(env,
+                    componentClass, "d", "()Ljava/lang/String;");
+                env->DeleteLocalRef(componentClass);
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+        getFormattedTextMethod = g_publicWinsChatComponentGetFormattedText;
     }
+    if (!getFormattedTextMethod) return nullptr;
+
+    jstring formattedName = (jstring)env->CallObjectMethod(component, getFormattedTextMethod);
+    if (!formattedName || env->ExceptionCheck()) {
+        env->ExceptionClear();
+        if (formattedName) env->DeleteLocalRef(formattedName);
+        return nullptr;
+    }
+
+    const bool winsActive = InterlockedCompareExchange(&g_publicWinsRuntimeEnabled, 0, 0) != 0 &&
+        InterlockedCompareExchange(&g_hypixelTntTagGameActive, 0, 0) != 0;
+    const bool timerActive = g_guiTimerNametagEnabled && g_timerActive && !g_betweenRoundsTimerActive;
+    if (!entity || (!winsActive && !timerActive)) return formattedName;
 
     jclass entityPlayerClass = nullptr;
     {
@@ -10904,24 +11343,97 @@ jstring JNICALL LunarRenderedComponentHookDispatch(
     }
     if (!entityPlayerClass || !env->IsInstanceOf(entity, entityPlayerClass)) return formattedName;
 
-    const double remaining = GetDecimalSeconds();
-    std::string result = JStringToUtf8(env, formattedName);
     PlayerIdentity identity = GetPlayerIdentityForHook(env, entity);
-    result = DecorateNameWithNametagTimer(
-        result, identity.name, remaining);
+    if (identity.name.empty()) return formattedName;
+
+    const std::string formatted = JStringToUtf8(env, formattedName);
+    std::string result = formatted;
+    bool cacheHit = false;
+    if (winsActive && IsUuidLookupId(identity.uuid)) {
+        QueuePublicWinsLookup(identity.uuid, identity.name);
+        unsigned long long wins = 0;
+        PublicWinsCachedResult cachedResult = GetPublicWinsCached(identity.uuid, identity.name, wins);
+        if (cachedResult != PUBLIC_WINS_CACHED_NONE) {
+            cacheHit = true;
+            result = DecorateNameWithPublicResult(result, identity.name, cachedResult, wins);
+        }
+    }
+    if (result != formatted) InterlockedIncrement(&g_publicWinsDecorationCount);
+    if (dispatchNumber <= 10) {
+        DebugLog("Public wins rendered-component dispatch=%ld player=%s cacheHit=%d timer=%d",
+            dispatchNumber, identity.name.c_str(), cacheHit ? 1 : 0, timerActive ? 1 : 0);
+    }
+
+    if (timerActive) {
+        const double remaining = GetDecimalSeconds();
+        result = DecorateNameWithNametagTimer(result, identity.name, remaining);
+        const LONG timerDispatchNumber = InterlockedIncrement(&g_lunarNametagTimerDispatchCount);
+        if (timerDispatchNumber <= 30) {
+            DebugLog("Lunar nametag timer render dispatch=%ld remaining=%.3f", timerDispatchNumber, remaining);
+        }
+    }
+    if (result == formatted) return formattedName;
+
     jstring patchedName = env->NewStringUTF(result.c_str());
     if (!patchedName || env->ExceptionCheck()) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         if (patchedName) env->DeleteLocalRef(patchedName);
         return formattedName;
     }
-
-    const LONG dispatchNumber = InterlockedIncrement(&g_lunarNametagTimerDispatchCount);
-    if (dispatchNumber <= 30) {
-        DebugLog("Lunar nametag timer render dispatch=%ld remaining=%.3f", dispatchNumber, remaining);
-    }
     env->DeleteLocalRef(formattedName);
     return patchedName;
+}
+
+// Lunar bundles the Adventure text library. Older builds kept the upstream
+// package; current builds relocate it under com/moonsworth/lunar/lib.
+constexpr const char* kUpstreamAdventurePackage = "net/kyori/adventure/";
+constexpr const char* kLunarRelocatedAdventurePackage = "com/moonsworth/lunar/lib/adventure/";
+std::mutex g_lunarAdventurePackageMutex;
+std::string g_lunarAdventurePackage;
+bool g_lunarAdventurePackageProbed = false;
+
+// Detected once, on the first call that has a JNI environment; a missing
+// class is expensive to probe, so the result (or its absence) is kept.
+std::string GetLunarAdventurePackage(JNIEnv* env) {
+    std::lock_guard<std::mutex> lock(g_lunarAdventurePackageMutex);
+    if (g_lunarAdventurePackageProbed) {
+        return g_lunarAdventurePackage.empty() ? kUpstreamAdventurePackage : g_lunarAdventurePackage;
+    }
+    if (!env) env = GetJNIEnvForCurrentThread();
+    if (!env) return kUpstreamAdventurePackage;
+
+    g_lunarAdventurePackageProbed = true;
+    for (const char* candidate : { kLunarRelocatedAdventurePackage, kUpstreamAdventurePackage }) {
+        const std::string componentClass = std::string(candidate) + "text/Component";
+        jclass localClass = FindClassLoose(env, componentClass.c_str());
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (localClass) {
+            env->DeleteLocalRef(localClass);
+            g_lunarAdventurePackage = candidate;
+            DebugLog("Lunar Adventure text package=%s", candidate);
+            return g_lunarAdventurePackage;
+        }
+    }
+    DebugLog("Lunar Adventure text package not found");
+    return kUpstreamAdventurePackage;
+}
+
+// Rewrites upstream Adventure class names to the package this Lunar build uses.
+std::string LunarAdventureDescriptor(JNIEnv* env, const char* upstreamDescriptor) {
+    std::string result = upstreamDescriptor ? upstreamDescriptor : "";
+    const std::string upstream = kUpstreamAdventurePackage;
+    const std::string package = GetLunarAdventurePackage(env);
+    if (package == upstream) return result;
+    for (size_t pos = result.find(upstream); pos != std::string::npos;
+        pos = result.find(upstream, pos + package.size())) {
+        result.replace(pos, upstream.size(), package);
+    }
+    return result;
+}
+
+std::string LunarAdventureNameDispatchDescriptor(JNIEnv* env) {
+    return LunarAdventureDescriptor(env,
+        "(Lnet/minecraft/entity/EntityLivingBase;)Lnet/kyori/adventure/text/Component;");
 }
 
 bool EnsureLunarAdventureFormattingJni(JNIEnv* env) {
@@ -10934,7 +11446,7 @@ bool EnsureLunarAdventureFormattingJni(JNIEnv* env) {
     }
 
     if (!g_lunarAdventureComponentClass) {
-        jclass localClass = FindClassLoose(env, "net/kyori/adventure/text/Component");
+        jclass localClass = FindClassLoose(env, LunarAdventureDescriptor(env, "net/kyori/adventure/text/Component").c_str());
         if (localClass && !env->ExceptionCheck()) {
             g_lunarAdventureComponentClass = (jclass)env->NewGlobalRef(localClass);
             env->DeleteLocalRef(localClass);
@@ -10942,7 +11454,7 @@ bool EnsureLunarAdventureFormattingJni(JNIEnv* env) {
         if (env->ExceptionCheck()) env->ExceptionClear();
     }
     if (!g_lunarAdventureTextColorClass) {
-        jclass localClass = FindClassLoose(env, "net/kyori/adventure/text/format/TextColor");
+        jclass localClass = FindClassLoose(env, LunarAdventureDescriptor(env, "net/kyori/adventure/text/format/TextColor").c_str());
         if (localClass && !env->ExceptionCheck()) {
             g_lunarAdventureTextColorClass = (jclass)env->NewGlobalRef(localClass);
             env->DeleteLocalRef(localClass);
@@ -10955,19 +11467,21 @@ bool EnsureLunarAdventureFormattingJni(JNIEnv* env) {
         g_lunarAdventureComponentTextColored = GetStaticMethodIDCompat(env,
             g_lunarAdventureComponentClass,
             "text",
-            "(Ljava/lang/String;Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/TextComponent;");
+            LunarAdventureDescriptor(env,
+                "(Ljava/lang/String;Lnet/kyori/adventure/text/format/TextColor;)Lnet/kyori/adventure/text/TextComponent;").c_str());
     }
     if (!g_lunarAdventureTextColorFromRgb) {
         g_lunarAdventureTextColorFromRgb = GetStaticMethodIDCompat(env,
             g_lunarAdventureTextColorClass,
             "color",
-            "(I)Lnet/kyori/adventure/text/format/TextColor;");
+            LunarAdventureDescriptor(env, "(I)Lnet/kyori/adventure/text/format/TextColor;").c_str());
     }
     if (!g_lunarAdventureComponentAppend) {
         g_lunarAdventureComponentAppend = GetMethodIDCompat(env,
             g_lunarAdventureComponentClass,
             "append",
-            "(Lnet/kyori/adventure/text/Component;)Lnet/kyori/adventure/text/Component;");
+            LunarAdventureDescriptor(env,
+                "(Lnet/kyori/adventure/text/Component;)Lnet/kyori/adventure/text/Component;").c_str());
     }
     if (env->ExceptionCheck()) env->ExceptionClear();
     return g_lunarAdventureComponentTextColored && g_lunarAdventureTextColorFromRgb &&
@@ -11036,7 +11550,7 @@ jobject JNICALL LunarAdventureNameHookDispatch(
                 g_lunarAdventureGetDisplayNameComponent = GetMethodIDCompat(env,
                     entityRuntimeClass,
                     "bridge$getDisplayNameComponent",
-                    "()Lnet/kyori/adventure/text/Component;");
+                    LunarAdventureDescriptor(env, "()Lnet/kyori/adventure/text/Component;").c_str());
                 env->DeleteLocalRef(entityRuntimeClass);
             }
             if (env->ExceptionCheck()) env->ExceptionClear();
@@ -11084,7 +11598,8 @@ jobject JNICALL LunarAdventureNameHookDispatch(
                     g_lunarAdventureTextContentSet = GetMethodIDCompat(env,
                         componentRuntimeClass,
                         "content",
-                        "(Ljava/lang/String;)Lnet/kyori/adventure/text/TextComponent;");
+                        LunarAdventureDescriptor(env,
+                            "(Ljava/lang/String;)Lnet/kyori/adventure/text/TextComponent;").c_str());
                 }
                 env->DeleteLocalRef(componentRuntimeClass);
             }
@@ -11479,7 +11994,7 @@ bool EnsurePublicWinsRenderedNameHelper(JNIEnv* env) {
 std::vector<unsigned char> BuildPublicWinsRenderedComponentHelperClassBytes() {
     std::vector<unsigned char> bytes;
     const std::string componentDescriptor = TranslateLunarDescriptor(
-        IsLunarNamedClient() ? "(Lpr;Leu;)Ljava/lang/String;" : "(Leu;)Ljava/lang/String;");
+        IsRemappedClient() ? "(Lpr;Leu;)Ljava/lang/String;" : "(Leu;)Ljava/lang/String;");
     AppendClassU4(bytes, 0xCAFEBABE);
     AppendClassU2(bytes, 0);
     AppendClassU2(bytes, 52);
@@ -11540,10 +12055,8 @@ std::vector<unsigned char> BuildPublicWinsRenderedComponentHelperClassBytes() {
     return bytes;
 }
 
-std::vector<unsigned char> BuildLunarAdventureNameHelperClassBytes() {
+std::vector<unsigned char> BuildLunarAdventureNameHelperClassBytes(const std::string& dispatchDescriptor) {
     std::vector<unsigned char> bytes;
-    const char* dispatchDescriptor =
-        "(Lnet/minecraft/entity/EntityLivingBase;)Lnet/kyori/adventure/text/Component;";
     AppendClassU4(bytes, 0xCAFEBABE);
     AppendClassU2(bytes, 0);
     AppendClassU2(bytes, 52);
@@ -11556,7 +12069,7 @@ std::vector<unsigned char> BuildLunarAdventureNameHelperClassBytes() {
         bytes.insert(bytes.end(), value, value + len);
     };
 
-    addUtf8("TntTagLunarAdventureNameHookV1"); // #1
+    addUtf8("TntTagLunarAdventureNameHookV2"); // #1
     AppendClassU1(bytes, 7); AppendClassU2(bytes, 1); // #2 Class
     addUtf8("java/lang/Object"); // #3
     AppendClassU1(bytes, 7); AppendClassU2(bytes, 3); // #4 Class
@@ -11566,9 +12079,9 @@ std::vector<unsigned char> BuildLunarAdventureNameHelperClassBytes() {
     AppendClassU1(bytes, 10); AppendClassU2(bytes, 4); AppendClassU2(bytes, 9); // #8 Object.<init>
     AppendClassU1(bytes, 12); AppendClassU2(bytes, 5); AppendClassU2(bytes, 6); // #9 NameAndType
     addUtf8("f"); // #10
-    addUtf8(dispatchDescriptor); // #11
+    addUtf8(dispatchDescriptor.c_str()); // #11
     addUtf8("SourceFile"); // #12
-    addUtf8("TntTagLunarAdventureNameHookV1.java"); // #13
+    addUtf8("TntTagLunarAdventureNameHookV2.java"); // #13
 
     AppendClassU2(bytes, 0x0021);
     AppendClassU2(bytes, 2);
@@ -11608,7 +12121,7 @@ bool EnsureLunarAdventureNameHelper(JNIEnv* env) {
     if (!env || !IsLunarNamedClient()) return false;
     if (g_lunarAdventureNameHelperClass) return true;
 
-    jclass helperClass = FindClassLoose(env, "TntTagLunarAdventureNameHookV1");
+    jclass helperClass = FindClassLoose(env, "TntTagLunarAdventureNameHookV2");
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
         if (helperClass) env->DeleteLocalRef(helperClass);
@@ -11616,9 +12129,10 @@ bool EnsureLunarAdventureNameHelper(JNIEnv* env) {
     }
     if (!helperClass) {
         jobject loader = GetClassLoaderForClass(env, g_publicWinsLivingRendererClass);
-        std::vector<unsigned char> helperBytes = BuildLunarAdventureNameHelperClassBytes();
+        std::vector<unsigned char> helperBytes = BuildLunarAdventureNameHelperClassBytes(
+            LunarAdventureNameDispatchDescriptor(env));
         helperClass = env->DefineClass(
-            "TntTagLunarAdventureNameHookV1",
+            "TntTagLunarAdventureNameHookV2",
             loader,
             reinterpret_cast<const jbyte*>(helperBytes.data()),
             (jsize)helperBytes.size());
@@ -11631,13 +12145,13 @@ bool EnsureLunarAdventureNameHelper(JNIEnv* env) {
                 hadException ? " (exception cleared)" : "");
             return false;
         }
-        DebugLog("Lunar Adventure nametag helper defined TntTagLunarAdventureNameHookV1");
+        DebugLog("Lunar Adventure nametag helper defined TntTagLunarAdventureNameHookV2");
     }
 
+    const std::string dispatchSignature = LunarAdventureNameDispatchDescriptor(env);
     JNINativeMethod method = {};
     method.name = const_cast<char*>("f");
-    method.signature = const_cast<char*>(
-        "(Lnet/minecraft/entity/EntityLivingBase;)Lnet/kyori/adventure/text/Component;");
+    method.signature = const_cast<char*>(dispatchSignature.c_str());
     method.fnPtr = reinterpret_cast<void*>(&LunarAdventureNameHookDispatch);
     if (env->RegisterNatives(helperClass, &method, 1) != JNI_OK || env->ExceptionCheck()) {
         bool hadException = env->ExceptionCheck();
@@ -11690,10 +12204,10 @@ bool EnsurePublicWinsRenderedComponentHelper(JNIEnv* env) {
 
     JNINativeMethod method = {};
     const std::string componentDescriptor = TranslateLunarDescriptor(
-        IsLunarNamedClient() ? "(Lpr;Leu;)Ljava/lang/String;" : "(Leu;)Ljava/lang/String;");
+        IsRemappedClient() ? "(Lpr;Leu;)Ljava/lang/String;" : "(Leu;)Ljava/lang/String;");
     method.name = const_cast<char*>("f");
     method.signature = const_cast<char*>(componentDescriptor.c_str());
-    method.fnPtr = IsLunarNamedClient()
+    method.fnPtr = IsRemappedClient()
         ? reinterpret_cast<void*>(&LunarRenderedComponentHookDispatch)
         : reinterpret_cast<void*>(&PublicWinsRenderedComponentHookDispatch);
     if (env->RegisterNatives(helperClass, &method, 1) != JNI_OK || env->ExceptionCheck()) {
@@ -11875,11 +12389,10 @@ bool AdjustNameTagLocalVariableTable(std::vector<unsigned char>& payload, uint16
 
 bool PatchRenderPlayerNameTagMethod(const std::vector<unsigned char>& originalBytes, std::vector<unsigned char>& patchedBytes) {
     patchedBytes = originalBytes;
-    const char* owner = "net/minecraft/client/renderer/entity/RenderPlayer";
-    const char* mappedMethodName = IsLunarNamedClient()
-        ? FindLunarMethodName(owner, "a", "(Lbet;DDDLjava/lang/String;FD)V")
-        : nullptr;
-    const std::string targetMethodName = mappedMethodName ? mappedMethodName : "a";
+    const std::string ownerName = GetRuntimeClassNameFor("bln");
+    const char* owner = ownerName.c_str();
+    const LunarMemberNameCandidates targetMethodNames =
+        GetPatchTargetMethodNames(owner, "a", "(Lbet;DDDLjava/lang/String;FD)V");
     const std::string targetDescriptor = TranslateLunarDescriptor("(Lbet;DDDLjava/lang/String;FD)V");
     const std::string dispatchDescriptor = TranslateLunarDescriptor("(Lbet;Ljava/lang/String;)Ljava/lang/String;");
 
@@ -11960,7 +12473,7 @@ bool PatchRenderPlayerNameTagMethod(const std::vector<unsigned char>& originalBy
             const std::string attributeName =
                 attributeNameIndex < utf8Constants.size() ? utf8Constants[(size_t)attributeNameIndex] : std::string();
 
-            if (methodName == targetMethodName && descriptor == targetDescriptor && attributeName == "Code") {
+            if (targetMethodNames.Contains(methodName) && descriptor == targetDescriptor && attributeName == "Code") {
                 size_t codeOffset = attributeStart;
                 uint16_t oldMaxStack = 0;
                 uint16_t oldMaxLocals = 0;
@@ -12120,11 +12633,10 @@ bool LoadPublicWinsTabOverlayClassBytes(JNIEnv* env, std::vector<unsigned char>&
 
 bool PatchPublicWinsTabNameMethod(const std::vector<unsigned char>& originalBytes, std::vector<unsigned char>& patchedBytes) {
     patchedBytes = originalBytes;
-    const char* owner = "net/minecraft/client/gui/GuiPlayerTabOverlay";
-    const char* mappedMethodName = IsLunarNamedClient()
-        ? FindLunarMethodName(owner, "a", "(Lbdc;)Ljava/lang/String;")
-        : nullptr;
-    const std::string targetMethodName = mappedMethodName ? mappedMethodName : "a";
+    const std::string ownerName = GetRuntimeClassNameFor("awh");
+    const char* owner = ownerName.c_str();
+    const LunarMemberNameCandidates targetMethodNames =
+        GetPatchTargetMethodNames(owner, "a", "(Lbdc;)Ljava/lang/String;");
     const std::string targetDescriptor = TranslateLunarDescriptor("(Lbdc;)Ljava/lang/String;");
     const std::string dispatchDescriptor = TranslateLunarDescriptor("(Lbdc;)Ljava/lang/String;");
     size_t cpOffset = 0;
@@ -12180,7 +12692,7 @@ bool PatchPublicWinsTabNameMethod(const std::vector<unsigned char>& originalByte
             std::string attributeName = attributeNameIndex < utf8Constants.size()
                 ? utf8Constants[attributeNameIndex] : std::string();
 
-            if (methodName == targetMethodName && descriptor == targetDescriptor && attributeName == "Code") {
+            if (targetMethodNames.Contains(methodName) && descriptor == targetDescriptor && attributeName == "Code") {
                 size_t codeOffset = attributeStart;
                 uint16_t oldMaxStack = 0;
                 uint16_t oldMaxLocals = 0;
@@ -12216,11 +12728,10 @@ bool PatchPublicWinsScorePlayerTeamFormatMethod(
     const std::vector<unsigned char>& originalBytes,
     std::vector<unsigned char>& patchedBytes) {
     patchedBytes = originalBytes;
-    const char* owner = "net/minecraft/scoreboard/ScorePlayerTeam";
-    const char* mappedMethodName = IsLunarNamedClient()
-        ? FindLunarMethodName(owner, "a", "(Lauq;Ljava/lang/String;)Ljava/lang/String;")
-        : nullptr;
-    const std::string targetMethodName = mappedMethodName ? mappedMethodName : "a";
+    const std::string ownerName = GetRuntimeClassNameFor("aul");
+    const char* owner = ownerName.c_str();
+    const LunarMemberNameCandidates targetMethodNames =
+        GetPatchTargetMethodNames(owner, "a", "(Lauq;Ljava/lang/String;)Ljava/lang/String;");
     const std::string targetDescriptor = TranslateLunarDescriptor(
         "(Lauq;Ljava/lang/String;)Ljava/lang/String;");
     const std::string dispatchDescriptor = TranslateLunarDescriptor(
@@ -12285,7 +12796,7 @@ bool PatchPublicWinsScorePlayerTeamFormatMethod(
             std::string attributeName = attributeNameIndex < utf8Constants.size()
                 ? utf8Constants[attributeNameIndex] : std::string();
 
-            if (methodName == targetMethodName &&
+            if (targetMethodNames.Contains(methodName) &&
                 descriptor == targetDescriptor &&
                 attributeName == "Code") {
                 size_t codeOffset = attributeStart;
@@ -12331,17 +12842,16 @@ bool PatchPublicWinsLivingRendererNameRead(
     const std::vector<unsigned char>& originalBytes,
     std::vector<unsigned char>& patchedBytes) {
     patchedBytes = originalBytes;
-    const char* owner = "net/minecraft/client/renderer/entity/RendererLivingEntity";
-    const char* mappedMethodName = IsLunarNamedClient()
-        ? FindLunarMethodName(owner, "b", "(Lpr;DDD)V")
-        : nullptr;
-    const std::string targetMethodName = mappedMethodName ? mappedMethodName : "b";
+    const std::string ownerName = GetRuntimeClassNameFor("bjl");
+    const char* owner = ownerName.c_str();
+    const LunarMemberNameCandidates targetMethodNames =
+        GetPatchTargetMethodNames(owner, "b", "(Lpr;DDD)V");
     const std::string targetDescriptor = TranslateLunarDescriptor("(Lpr;DDD)V");
-    const bool lunarClient = IsLunarNamedClient();
+    const bool remappedClient = IsRemappedClient();
     const std::string dispatchDescriptor = TranslateLunarDescriptor(
-        lunarClient ? "(Lpr;Leu;)Ljava/lang/String;" : "(Lpr;)Ljava/lang/String;");
+        remappedClient ? "(Lpr;Leu;)Ljava/lang/String;" : "(Lpr;)Ljava/lang/String;");
     std::vector<uint16_t> cachedFormattedNameRefs;
-    if (!lunarClient && !FindClassMethodRefs(
+    if (!remappedClient && !FindClassMethodRefs(
             originalBytes, 10, "getCachedFormattedName", "()Ljava/lang/String;",
             cachedFormattedNameRefs)) {
         DebugLog("Public wins rendered-name hook could not resolve pr.getCachedFormattedName call");
@@ -12357,10 +12867,10 @@ bool PatchPublicWinsLivingRendererNameRead(
     uint16_t nextIndex = constantPoolCount;
     uint16_t helperNameUtf8 = AppendClassUtf8Cp(
         cpAdditions, nextIndex,
-        lunarClient ? "TntTagRenderedComponentHookV6" : "TntTagRenderedNameHookV4");
+        remappedClient ? "TntTagRenderedComponentHookV6" : "TntTagRenderedNameHookV4");
     uint16_t helperClass = AppendClassClassCp(cpAdditions, nextIndex, helperNameUtf8);
     uint16_t dispatchNameUtf8 = AppendClassUtf8Cp(
-        cpAdditions, nextIndex, lunarClient ? "f" : "e");
+        cpAdditions, nextIndex, remappedClient ? "f" : "e");
     uint16_t dispatchDescUtf8 = AppendClassUtf8Cp(
         cpAdditions, nextIndex, dispatchDescriptor.c_str());
     uint16_t dispatchNameAndType = AppendClassNameAndTypeCp(
@@ -12410,9 +12920,9 @@ bool PatchPublicWinsLivingRendererNameRead(
             std::string attributeName = attributeNameIndex < utf8Constants.size()
                 ? utf8Constants[attributeNameIndex] : std::string();
 
-            const bool isLunarWrappedRenderName = IsLunarNamedClient() &&
-                methodName.rfind("renderName$mixinextras$wrapped$", 0) == 0;
-            if ((methodName != targetMethodName && !isLunarWrappedRenderName) ||
+            const bool isLunarWrappedRenderName = IsRemappedClient() &&
+                IsMixinExtrasWrappedMethod(methodName, targetMethodNames);
+            if ((!targetMethodNames.Contains(methodName) && !isLunarWrappedRenderName) ||
                 descriptor != targetDescriptor || attributeName != "Code") {
                 continue;
             }
@@ -12428,7 +12938,7 @@ bool PatchPublicWinsLivingRendererNameRead(
 
             for (uint32_t codeIndex = 0; codeIndex + 4 < codeLength; ++codeIndex) {
                 size_t p = codeOffset + codeIndex;
-                if (!lunarClient && patchedBytes[p] == 0xB6) {
+                if (!remappedClient && patchedBytes[p] == 0xB6) {
                     uint16_t methodRef = (uint16_t)(
                         ((uint16_t)patchedBytes[p + 1] << 8) | patchedBytes[p + 2]);
                     if (std::find(cachedFormattedNameRefs.begin(), cachedFormattedNameRefs.end(), methodRef) ==
@@ -12448,7 +12958,7 @@ bool PatchPublicWinsLivingRendererNameRead(
                     return true;
                 }
 
-                if (!lunarClient) continue;
+                if (!remappedClient) continue;
                 if (patchedBytes[p] != 0xB9 ||
                     patchedBytes[p + 3] != 0x01 ||
                     patchedBytes[p + 4] != 0x00) continue;
@@ -12484,7 +12994,7 @@ bool PatchLunarAdventureRenderName(
     if (!FindClassInterfaceMethodRefs(
             originalBytes,
             "bridge$getDisplayNameComponent",
-            "()Lnet/kyori/adventure/text/Component;",
+            LunarAdventureDescriptor(nullptr, "()Lnet/kyori/adventure/text/Component;").c_str(),
             displayComponentRefs)) {
         DebugLog("Lunar Adventure nametag hook could not resolve display-component interface call");
         return false;
@@ -12499,13 +13009,13 @@ bool PatchLunarAdventureRenderName(
     std::vector<unsigned char> cpAdditions;
     uint16_t nextIndex = constantPoolCount;
     uint16_t helperNameUtf8 = AppendClassUtf8Cp(
-        cpAdditions, nextIndex, "TntTagLunarAdventureNameHookV1");
+        cpAdditions, nextIndex, "TntTagLunarAdventureNameHookV2");
     uint16_t helperClass = AppendClassClassCp(cpAdditions, nextIndex, helperNameUtf8);
     uint16_t dispatchNameUtf8 = AppendClassUtf8Cp(cpAdditions, nextIndex, "f");
     uint16_t dispatchDescUtf8 = AppendClassUtf8Cp(
         cpAdditions,
         nextIndex,
-        "(Lnet/minecraft/entity/EntityLivingBase;)Lnet/kyori/adventure/text/Component;");
+        LunarAdventureNameDispatchDescriptor(nullptr).c_str());
     uint16_t dispatchNameAndType = AppendClassNameAndTypeCp(
         cpAdditions, nextIndex, dispatchNameUtf8, dispatchDescUtf8);
     uint16_t dispatchMethodRef = AppendClassMethodRefCp(
@@ -12553,7 +13063,8 @@ bool PatchLunarAdventureRenderName(
                 ? utf8Constants[attributeNameIndex] : std::string();
             const bool isAdventureRenderWrapper =
                 methodName.rfind("wrapMethod$", 0) == 0 &&
-                methodName.find("$renderName") != std::string::npos;
+                (methodName.find("$renderName") != std::string::npos ||
+                    methodName.find("$func_177067_a") != std::string::npos);
             if (!isAdventureRenderWrapper || attributeName != "Code") continue;
             foundWrapper = true;
 
@@ -12630,7 +13141,7 @@ bool EnsurePublicWinsRenderedNameHook(JNIEnv* env) {
         return false;
     }
 
-    bool hookReady = IsLunarNamedClient()
+    bool hookReady = IsRemappedClient()
         ? EnsurePublicWinsRenderedComponentHelper(env)
         : EnsurePublicWinsRenderedNameHelper(env);
     if (hookReady && IsLunarNamedClient()) {
@@ -13993,7 +14504,7 @@ void GetTimerDrawMetrics(int w, int h, const std::string& display, float& posX, 
 }
 
 void DrawOverlay(int w, int h) {
-    if (!g_config.visible || !g_guiTimerEnabled || w <= 0 || h <= 0) return;
+    if (!g_config.visible || !g_guiTimerEnabled || !IsOnScreenTimerVisible() || w <= 0 || h <= 0) return;
     g_screenW = w; g_screenH = h;
     double decSec = GetDecimalSeconds();
     if (decSec < 0.0) return;
@@ -14069,7 +14580,7 @@ void APIENTRY hk_glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenu
         return;
     }
 
-    if (g_guiTimerCrosshairMode && g_timerActive &&
+    if (g_guiTimerCrosshairMode && IsOnScreenTimerVisible() &&
         sfactorRGB == 0x0307 && dfactorRGB == 0x0301) {
         realProc(GL_ZERO, GL_ONE, sfactorAlpha, dfactorAlpha);
         return;
@@ -14292,20 +14803,44 @@ void SetOverlayWindowAppId(HWND hwnd) {
     propertyStore->Release();
 }
 
+#ifndef GL_CURRENT_PROGRAM
+#define GL_CURRENT_PROGRAM 0x8B8D
+#endif
+
+// Reset by hk_SwapBuffers; set once the per-frame texture maintenance ran.
+volatile LONG g_tntVisualFrameMaintenanceDone = 0;
+
+// Post-processing passes (motion blur, GUI blur, entity outlines) bind their
+// input textures and shader program and then clear their output framebuffer
+// with colour and depth. Rebinding the block atlas there makes that pass draw
+// the atlas for one frame, which shows up as a flash. Such clears always run
+// with a program bound; the frame-start and world-start clears never do.
+bool IsSafeClearForTextureMaintenance() {
+    GLint program = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    return program == 0;
+}
+
 void APIENTRY hk_glClear(GLbitfield mask) {
     if (InterlockedCompareExchange(&g_shutdownRequested, 0, 0) != 0) {
         o_glClear(mask);
         return;
     }
-    // Run render-thread maintenance once on the full-buffer clear at
-    // the start of the world render. Later partial clears are passthrough.
+    // Run render-thread maintenance on full-buffer clears. Partial clears
+    // are passthrough.
     if ((mask & GL_COLOR_BUFFER_BIT) == 0 || (mask & GL_DEPTH_BUFFER_BIT) == 0) {
         o_glClear(mask);
         return;
     }
 
     ProcessPendingPerspectiveRefresh();
-    UpdateTntVisualOverridesOnRenderThread();
+    // Texture uploads run at most once per frame, and only outside
+    // shader passes.
+    if (InterlockedCompareExchange(&g_tntVisualFrameMaintenanceDone, 0, 0) == 0 &&
+        IsSafeClearForTextureMaintenance()) {
+        InterlockedExchange(&g_tntVisualFrameMaintenanceDone, 1);
+        UpdateTntVisualOverridesOnRenderThread();
+    }
     if (g_guiExtrasMutedVoice && g_guiExtrasMutedVoiceHideMuteReminder) {
         bool packetFilterInstalled = InterlockedCompareExchange(&g_mutedVoicePacketFilterInstalled, 0, 0) != 0;
         bool hasPendingSeparatorCleanup =
@@ -14331,6 +14866,7 @@ BOOL WINAPI hk_SwapBuffers(HDC hdc) {
     if (InterlockedCompareExchange(&g_shutdownRequested, 0, 0) != 0) {
         return o_SwapBuffers(hdc);
     }
+    InterlockedExchange(&g_tntVisualFrameMaintenanceDone, 0);
 
     HGLRC currentContext = wglGetCurrentContext();
     HDC currentDC = wglGetCurrentDC();
@@ -14427,7 +14963,7 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     if (msg == WM_MOUSEMOVE) { g_mouseX = mx; g_mouseY = my; }
 
     std::string timerDisplay;
-    if (g_timerActive && g_screenW > 0 && g_screenH > 0) timerDisplay = FormatTimerText(GetDecimalSeconds());
+    if (IsOnScreenTimerVisible() && g_screenW > 0 && g_screenH > 0) timerDisplay = FormatTimerText(GetDecimalSeconds());
 
     float posX = 0.0f;
     float posY = 0.0f;
@@ -14671,6 +15207,7 @@ static RECT g_timerCard = {};
 static RECT g_timerShowToggleRect = {};
 static RECT g_timerExpandRect = {};
 static RECT g_timerLockToggleRect = {};
+static RECT g_timerBetweenRoundsToggleRect = {};
 static RECT g_timerNametagToggleRect = {};
 static RECT g_timerNametagPrefixRect = {};
 static RECT g_timerNametagSuffixRect = {};
@@ -14944,7 +15481,7 @@ const GuiPalette& GetGuiPalette() {
 constexpr int kGuiCardHeaderHeight = 56;
 constexpr int kGuiCardGap = 14;
 constexpr int kGuiPerspectiveExpandedHeight = 128;
-constexpr int kGuiTimerExpandedHeight = 364;
+constexpr int kGuiTimerExpandedHeight = 398;
 constexpr int kGuiSpeedExpandedHeight = 206;
 constexpr int kGuiPublicHelpersExpandedHeight = 180;
 constexpr int kGuiExtrasExpandedHeight = 174;
@@ -16413,8 +16950,9 @@ void LayoutGuiControls(int clientW, int clientH) {
     g_timerDefaultScoreboardToggleRect = MakeRectWH(g_timerCard.right - 64, g_timerCard.top + 206 + legacyBodyShift + timerPrefixRowOffset, 46, 24);
     g_timerCaptureToggleRect = MakeRectWH(g_timerCard.right - 64, g_timerCard.top + 240 + legacyBodyShift + timerPrefixRowOffset, 46, 24);
     g_timerLockToggleRect = MakeRectWH(g_timerCard.right - 64, g_timerCard.top + 274 + legacyBodyShift + timerPrefixRowOffset, 46, 24);
-    g_timerScaleTrackRect = MakeRectWH(g_timerCard.left + 18, g_timerCard.top + 324 + legacyBodyShift + timerPrefixRowOffset, cardW - 36, 8);
-    g_timerScaleHitRect = MakeRectWH(g_timerCard.left + 18, g_timerCard.top + 312 + legacyBodyShift + timerPrefixRowOffset, cardW - 36, 28);
+    g_timerBetweenRoundsToggleRect = MakeRectWH(g_timerCard.right - 64, g_timerCard.top + 308 + legacyBodyShift + timerPrefixRowOffset, 46, 24);
+    g_timerScaleTrackRect = MakeRectWH(g_timerCard.left + 18, g_timerCard.top + 358 + legacyBodyShift + timerPrefixRowOffset, cardW - 36, 8);
+    g_timerScaleHitRect = MakeRectWH(g_timerCard.left + 18, g_timerCard.top + 346 + legacyBodyShift + timerPrefixRowOffset, cardW - 36, 28);
 
     y += timerHeight + kGuiCardGap;
 
@@ -17810,6 +18348,7 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 DrawTextLine(memDC, MakeRectWH(g_timerCard.left + 18, g_timerDefaultScoreboardToggleRect.top - 2, 210, 16), "Edit Default Scoreboard", NormalizeTimerDecimalPlaces(g_guiTimerDecimalPlaces) > 0 ? kGuiText : kGuiMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 DrawTextLine(memDC, MakeRectWH(g_timerCard.left + 18, g_timerCaptureToggleRect.top - 2, 180, 16), "OBS and Screenshots", kGuiText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 DrawTextLine(memDC, MakeRectWH(g_timerCard.left + 18, g_timerLockToggleRect.top - 2, 180, 16), "Lock free placement", kGuiText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextLine(memDC, MakeRectWH(g_timerCard.left + 18, g_timerBetweenRoundsToggleRect.top - 2, 210, 16), "Show between rounds", kGuiText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 DrawTextLine(memDC, MakeRectWH(g_timerScaleTrackRect.left, g_timerScaleTrackRect.top - 22, 120, 16), "Timer size", kGuiMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 DrawTextLine(memDC, MakeRectWH(g_timerScaleTrackRect.right - 80, g_timerScaleTrackRect.top - 22, 80, 16), FormatTimerScaleLabel(g_config.scale), kGuiText, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
@@ -17837,6 +18376,7 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 DrawToggleSwitch(memDC, g_timerDefaultScoreboardToggleRect, g_guiTimerEditDefaultScoreboard && NormalizeTimerDecimalPlaces(g_guiTimerDecimalPlaces) > 0);
                 DrawToggleSwitch(memDC, g_timerCaptureToggleRect, g_guiTimerObsScreenshotsEnabled);
                 DrawToggleSwitch(memDC, g_timerLockToggleRect, g_guiTimerLocked);
+                DrawToggleSwitch(memDC, g_timerBetweenRoundsToggleRect, g_guiTimerShowBetweenRounds);
                 DrawSlider(memDC, g_timerScaleTrackRect, GetTimerScaleRatio(g_config.scale));
 
                 RestoreDC(memDC, savedDc);
@@ -18417,6 +18957,12 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             RequestGuiRepaint();
             return 0;
         }
+        if (PointInVisibleCardRect(g_timerCard, g_timerBetweenRoundsToggleRect, x, y)) {
+            g_guiTimerShowBetweenRounds = !g_guiTimerShowBetweenRounds;
+            SaveToolSettings();
+            RequestGuiRepaint();
+            return 0;
+        }
         if (PointInVisibleCardRect(g_timerCard, g_timerModeOverlayRect, x, y)) {
             g_guiTimerCrosshairMode = false;
             SaveToolSettings();
@@ -18883,7 +19429,7 @@ bool LogLunarNametagTimerSmokeSample(const char* label) {
         jmethodID adventureMethod = GetStaticMethodIDCompat(g_env,
             g_lunarAdventureNameHelperClass,
             "f",
-            "(Lnet/minecraft/entity/EntityLivingBase;)Lnet/kyori/adventure/text/Component;");
+            LunarAdventureNameDispatchDescriptor(g_env).c_str());
         jobject adventureComponent = adventureMethod
             ? g_env->CallStaticObjectMethod(
                 g_lunarAdventureNameHelperClass, adventureMethod, player)
@@ -19158,11 +19704,22 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
             bool inHypixelTntTagGame = false;
             int scoreboardRoundNumber = -1;
             std::string scoreboardMapName;
+            bool scoreboardIsPrimeTag = false;
             std::string timer = ReadExplosionTimer(
                 &inTntTagGame,
                 &inHypixelTntTagGame,
                 &scoreboardRoundNumber,
-                &scoreboardMapName);
+                &scoreboardMapName,
+                &scoreboardIsPrimeTag);
+            if (scoreboardIsPrimeTag) g_lastPrimeTagContextSeenMs = nowMs;
+            {
+                const bool primeTagActive = g_lastPrimeTagContextSeenMs != 0 &&
+                    nowMs - g_lastPrimeTagContextSeenMs <= kTntTagContextGraceMs;
+                if (primeTagActive != g_primeTagGameActive) {
+                    DebugLog("Prime Tag scoreboard %s", primeTagActive ? "detected" : "left");
+                }
+                g_primeTagGameActive = primeTagActive;
+            }
             if (inTntTagGame) {
                 g_lastTntTagContextSeenMs = nowMs;
                 if (inHypixelTntTagGame) g_lastHypixelTntTagContextSeenMs = nowMs;
@@ -19202,7 +19759,7 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
             // so names stay untouched outside TNT Tag while the pre-game lobby
             // no longer has a render-frame race during hook installation.
             if (g_guiPublicWinsEnabled) {
-                if (IsLunarNamedClient()) {
+                if (IsRemappedClient()) {
                     EnsurePublicWinsTabNameHook(g_env);
                     EnsurePublicWinsScoreboardFormatHook(g_env);
                     EnsurePublicWinsRenderedNameHook(g_env);
@@ -19220,14 +19777,56 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
             UpdateTagScoreboardVisibility(g_guiExtrasDisableTagScoreboard && inTntTagGame);
 
             char colorCode = 'a';
-            std::string seconds = timer.empty() ? "" : ExtractSeconds(timer, colorCode);
-            bool hasTimerNumber = !seconds.empty();
-            int newSeconds = hasTimerNumber ? atoi(seconds.c_str()) : -1;
+            double serverSeconds = -1.0;
+            bool serverHasDecimals = false;
+            bool hasTimerNumber = !timer.empty() &&
+                ExtractTimerSeconds(timer, serverSeconds, serverHasDecimals, colorCode);
+            int newSeconds = hasTimerNumber ? GetWholeTimerSeconds(serverSeconds) : -1;
             double rawCurrentRemaining = g_timerActive
                 ? GetRawDecimalSeconds()
                 : -1.0;
 
-            if (inTntTagGame && hasTimerNumber && newSeconds > 0) {
+            // Prime Tag keeps counting in the explosion line during its break
+            // between rounds, where Hypixel leaves the line without a number. A
+            // countdown that appears right after a round ends is that break, so
+            // it stays a between-round timer instead of starting a new round.
+            // If the round's final "0" and the break's first value arrived
+            // together, the round end was never seen: on Prime Tag a jump from
+            // nearly zero up to the break countdown also ends the round.
+            const bool primeTagRoundEndSkipped = g_primeTagGameActive && inTntTagGame &&
+                inHypixelTntTagGame && hasTimerNumber && g_roundTimerObserved &&
+                g_timerActive && !g_betweenRoundsTimerActive &&
+                rawCurrentRemaining >= 0.0 && rawCurrentRemaining <= 1.25 &&
+                serverSeconds >= kServerBreakCountdownMinimumSeconds;
+            if (primeTagRoundEndSkipped) {
+                RecordRoundTimingEnd(nowMs, rawCurrentRemaining, "break-countdown-near-zero");
+                g_betweenRoundsTimerActive = true;
+                g_betweenRoundsStartedAtMs = nowMs;
+            }
+            const bool serverBreakStarting = inTntTagGame && hasTimerNumber &&
+                g_betweenRoundsTimerActive && !g_serverBreakCountdown &&
+                g_betweenRoundsStartedAtMs != 0 &&
+                nowMs - g_betweenRoundsStartedAtMs <= kServerBreakCountdownStartWindowMs &&
+                serverSeconds >= kServerBreakCountdownMinimumSeconds;
+            const bool serverBreakContinuing = inTntTagGame && hasTimerNumber &&
+                g_betweenRoundsTimerActive && g_serverBreakCountdown && g_timerActive &&
+                newSeconds <= g_explosionSeconds + 1;
+
+            if (serverBreakStarting || serverBreakContinuing) {
+                if (serverBreakStarting) {
+                    g_serverBreakCountdown = true;
+                    // The server gives the break's length, so there is nothing
+                    // to learn for the fallback duration.
+                    g_betweenRoundsStartedAtMs = 0;
+                    DebugLog("Between-round timer follows server countdown seconds=%.2f decimals=%d",
+                        serverSeconds, serverHasDecimals ? 1 : 0);
+                }
+                SyncTimerToServerValue(
+                    serverSeconds, newSeconds, serverHasDecimals, '6', serverBreakStarting);
+                g_lastRoundTimerSeenMs = nowMs;
+                g_timerActive = true;
+            }
+            else if (inTntTagGame && hasTimerNumber && newSeconds > 0) {
                 bool phaseChanged = g_betweenRoundsTimerActive;
                 if (inHypixelTntTagGame) {
                     RecordRoundTimingStartOrTick(
@@ -19239,15 +19838,12 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
                 }
                 g_betweenRoundsTimerActive = false;
                 g_betweenRoundsStartedAtMs = 0;
+                g_serverBreakCountdown = false;
                 g_roundTimerObserved = true;
                 g_lastRoundTimerSeenMs = nowMs;
 
-                if (!g_timerActive || phaseChanged || newSeconds != g_explosionSeconds) {
-                    g_explosionSeconds = newSeconds;
-                    g_timerStartSeconds = (double)newSeconds;
-                    g_explosionColorCode = colorCode;
-                    QueryPerformanceCounter(&g_explosionSetAt);
-                }
+                SyncTimerToServerValue(
+                    serverSeconds, newSeconds, serverHasDecimals, colorCode, phaseChanged);
                 g_timerActive = true;
             }
             else {
@@ -19288,14 +19884,21 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
                     g_timerActive = false;
                     g_betweenRoundsTimerActive = false;
                     g_betweenRoundsStartedAtMs = 0;
+                    g_serverBreakCountdown = false;
+                    g_timerSourceHasDecimals = false;
                     g_roundTimerObserved = false;
                     g_lastRoundTimerSeenMs = 0;
                     ResetCurrentRoundTimingObservation();
                 }
                 else if (g_betweenRoundsTimerActive) {
-                    if (g_betweenRoundsStartedAtMs != 0 &&
-                        (nowMs - g_betweenRoundsStartedAtMs) >=
-                        (ULONGLONG)(g_timerStartSeconds * 1000.0)) {
+                    // The server's own break countdown ends when its number
+                    // goes away (game over); the learned one when it runs out.
+                    const bool breakOver = g_serverBreakCountdown
+                        ? !hasTimerNumber && nowMs - g_lastRoundTimerSeenMs > 500
+                        : g_betweenRoundsStartedAtMs != 0 &&
+                            (nowMs - g_betweenRoundsStartedAtMs) >=
+                            (ULONGLONG)(g_timerStartSeconds * 1000.0);
+                    if (breakOver) {
                         g_explosionSeconds = -1;
                         g_timerStartSeconds = -1.0;
                         g_timerActive = false;
@@ -19309,18 +19912,20 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
                 }
             }
 
-            const bool useBadlionPublicWinsNameCache = !IsLunarNamedClient() &&
+            const bool useBadlionPublicWinsNameCache = !IsRemappedClient() &&
                 g_guiPublicWinsEnabled && inHypixelTntTagGame;
             bool shouldShowNametagTimer = g_guiTimerNametagEnabled &&
                 g_timerActive && !g_betweenRoundsTimerActive;
             if (shouldShowNametagTimer) {
                 if (g_lastTimerNametagUpdateMs == 0 || (nowMs - g_lastTimerNametagUpdateMs) >= 100) {
-                    if (IsLunarNamedClient()) {
+                    if (IsRemappedClient()) {
                         // Lunar retains the first ScorePlayerTeam-formatted nametag in
                         // parts of its render pipeline. Patch the transformed living-
                         // entity renderer and compute the suffix every rendered frame.
                         if (!g_teamSuffixCache.empty()) ApplyTimerToPlayerTeams(false);
                         EnsurePublicWinsRenderedNameHook(g_env);
+                        // Tab rows get the timer from the tab-name hook.
+                        EnsurePublicWinsTabNameHook(g_env);
                     }
                     else {
                         ApplyTimerToPlayerTeams(true);

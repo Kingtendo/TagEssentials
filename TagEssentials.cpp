@@ -28,7 +28,7 @@ public:
 
         DWORD pid = FindMinecraftProcess();
         if (!pid) {
-            ShowError(L"Supported Badlion or Lunar Client 1.8.9 javaw.exe not running!");
+            ShowError(L"Supported Badlion, Lunar Client or One Client 1.8.9 javaw.exe not running!");
             DeleteFileW(stagedDllPath.c_str());
             return false;
         }
@@ -650,6 +650,8 @@ private:
         if (lowerPath.find(L"\\.lunarclient\\") != std::wstring::npos) return 1050;
         if (lowerPath.find(L"badlion client\\data\\jdk") != std::wstring::npos) return 1000;
         if (lowerPath.find(L"badlion client") != std::wstring::npos) return 800;
+        // One Client (Polyfrost) runs its own Java runtime under %APPDATA%.
+        if (lowerPath.find(L"\\polyfrost\\oneclient\\") != std::wstring::npos) return 900;
         if (lowerPath.find(L"\\program files\\java\\") != std::wstring::npos) return -100;
         if (lowerPath.find(L"\\javaw.exe") != std::wstring::npos) return 10;
         return 0;

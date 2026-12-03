@@ -49,6 +49,7 @@ for (const line of fs.readFileSync(srgPath, 'utf8').split(/\r?\n/)) {
         owner: match[2].slice(0, rightSlash),
         obfuscated: match[1].slice(leftSlash + 1),
         named: fieldNames.get(srgName) || srgName,
+        srg: srgName,
       });
     }
     continue;
@@ -65,6 +66,7 @@ for (const line of fs.readFileSync(srgPath, 'utf8').split(/\r?\n/)) {
         obfuscated: match[1].slice(leftSlash + 1),
         descriptor: match[2],
         named: methodNames.get(srgName) || srgName,
+        srg: srgName,
       });
     }
   }
@@ -84,25 +86,23 @@ output.push('');
 output.push('// Generated from MCP 1.8.9 joined.srg plus stable_22 CSV names.');
 output.push('// This is an altered mapping-data derivative; see third_party/mcp/LICENSE.txt.');
 output.push('// Regenerate with: node tools\\generate_lunar_mappings.js');
-output.push('struct LunarClassNameMapping { const char* obfuscated; const char* named; };');
-output.push('struct LunarFieldNameMapping { const char* owner; const char* obfuscated; const char* named; };');
-output.push('struct LunarMethodNameMapping { const char* owner; const char* obfuscated; const char* descriptor; const char* named; };');
+output.push('#include "NameMappingTypes.h"');
 output.push('');
-output.push('static const LunarClassNameMapping kLunarClassNameMappings[] = {');
+output.push('static const ClassNameMapping kLunarClassNameMappings[] = {');
 for (const entry of classes) {
   output.push(`    { ${quote(entry.obfuscated)}, ${quote(entry.named)} },`);
 }
 output.push('};');
 output.push('');
-output.push('static const LunarFieldNameMapping kLunarFieldNameMappings[] = {');
+output.push('static const FieldNameMapping kLunarFieldNameMappings[] = {');
 for (const entry of fields) {
-  output.push(`    { ${quote(entry.owner)}, ${quote(entry.obfuscated)}, ${quote(entry.named)} },`);
+  output.push(`    { ${quote(entry.owner)}, ${quote(entry.obfuscated)}, ${quote(entry.named)}, ${quote(entry.srg)} },`);
 }
 output.push('};');
 output.push('');
-output.push('static const LunarMethodNameMapping kLunarMethodNameMappings[] = {');
+output.push('static const MethodNameMapping kLunarMethodNameMappings[] = {');
 for (const entry of methods) {
-  output.push(`    { ${quote(entry.owner)}, ${quote(entry.obfuscated)}, ${quote(entry.descriptor)}, ${quote(entry.named)} },`);
+  output.push(`    { ${quote(entry.owner)}, ${quote(entry.obfuscated)}, ${quote(entry.descriptor)}, ${quote(entry.named)}, ${quote(entry.srg)} },`);
 }
 output.push('};');
 

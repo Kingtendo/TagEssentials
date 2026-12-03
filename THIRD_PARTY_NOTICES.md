@@ -14,10 +14,15 @@ TagEssentials includes or uses the following third party components:
   The inputs and altered generated table are distributed under the modified
   zlib notice copied to `third_party/mcp/LICENSE.txt`; the generated table is
   not represented as the original mapping distribution.
+* `third_party/ornithe/calamus-intermediary-gen2/1.8.9/mappings.tiny` is the
+  OrnitheMC Calamus generation 2 intermediary for Minecraft 1.8.9, used to
+  create `TagEssentialsMod/OrnitheMappings.generated.h` for One Client. It is
+  dedicated to the public domain under CC0 1.0; see
+  `third_party/ornithe/LICENSE.txt`.
 
-Minecraft, Microsoft, Hypixel, Badlion, and Lunar Client names and marks belong
-to their respective owners. Their inclusion describes compatibility only and
-does not imply endorsement.
+Minecraft, Microsoft, Hypixel, Badlion, Lunar Client, One Client, and Polyfrost
+names and marks belong to their respective owners. Their inclusion describes
+compatibility only and does not imply endorsement.
 
 The TagEssentials icon and original UI/theme artwork under `assets/` are owned
 by the project author and distributed under the repository's MIT License.
