@@ -261,6 +261,22 @@ private:
             true);
     }
 
+    static bool FileHasContent(const std::wstring& path, const void* bytes, DWORD byteCount) {
+        HANDLE fileHandle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (fileHandle == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER fileSize = {};
+        bool same = GetFileSizeEx(fileHandle, &fileSize) && fileSize.QuadPart == byteCount;
+        if (same) {
+            std::vector<BYTE> existing(byteCount);
+            DWORD bytesRead = 0;
+            same = ReadFile(fileHandle, existing.data(), byteCount, &bytesRead, nullptr) &&
+                bytesRead == byteCount && memcmp(existing.data(), bytes, byteCount) == 0;
+        }
+        CloseHandle(fileHandle);
+        return same;
+    }
+
     static bool WriteBytesToFile(
         const std::wstring& path,
         const void* bytes,
@@ -512,8 +528,6 @@ private:
         if (!HasResource(IDR_TAGESSENTIALS_PUBLIC_HELPERS)) return true;
 
         std::wstring configPath = runtimeDir + L"\\public_helpers_server.txt";
-        if (FileExists(configPath)) return true;
-
         const void* bytes = nullptr;
         DWORD size = 0;
         if (!LoadResourceBytes(
@@ -524,7 +538,19 @@ private:
             true)) {
             return false;
         }
-        return WriteBytesToFile(configPath, bytes, size, L"Public Helpers configuration");
+        // The runtime folder survives an update, so a file from an older build
+        // can still name an old server or token.
+        if (FileHasContent(configPath, bytes, size)) return true;
+
+        const bool hadConfig = FileExists(configPath);
+        const std::wstring newPath = configPath + L".new";
+        if (!WriteBytesToFile(newPath, bytes, size, L"Public Helpers configuration")) return false;
+        if (MoveFileExW(newPath.c_str(), configPath.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+        DeleteFileW(newPath.c_str());
+        // In use or write-protected: the old file is better than not starting.
+        if (hadConfig) return true;
+        ShowError(L"Failed to create the Public Helpers configuration file.");
+        return false;
     }
 
     static bool StageEmbeddedRuntime(
