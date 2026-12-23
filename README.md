@@ -42,8 +42,7 @@ through the [PrimeTag Discord](https://discord.gg/primetag).
 * Visual Studio 2022 with **Desktop development with C++** to build.
 * A JDK with `JAVA_HOME` set (Temurin 21 is used by CI).
 * Node.js 22 or newer for the optional muted voice helper tests. The standalone
-  release script downloads a pinned Node.js runtime when a suitable local version
-  is not available.
+  release script downloads and embeds its own pinned Node.js runtime.
 
 Client updates can change obfuscated classes and break compatibility. A build
 succeeding does not prove that every hook still works against a newly updated
