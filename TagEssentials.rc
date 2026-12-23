@@ -1,7 +1,5 @@
 #include "resource.h"
 
-#ifndef EMBEDDED_DLL_PATH
-#error EMBEDDED_DLL_PATH must be defined by the project configuration.
-#endif
 IDI_APPICON ICON "TagEssentials.ico"
-IDR_TAGESSENTIALS_MOD RCDATA EMBEDDED_DLL_PATH
+// The project adds x64\<Configuration> to the resource include directories.
+IDR_TAGESSENTIALS_MOD RCDATA "TagEssentialsMod.dll"

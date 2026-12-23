@@ -93,6 +93,7 @@ function createDefaultConfig(configPath) {
 function loadConfig() {
     const configPath = path.join(__dirname, 'mutedVoiceBot.config.json');
     let config = { ...DEFAULT_CONFIG };
+    let configError = '';
 
     log(`looking for config at: ${configPath}`);
 
@@ -108,14 +109,17 @@ function loadConfig() {
 
     if (fs.existsSync(configPath)) {
         try {
-            const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+            // Notepad can save UTF-8 with a byte order mark, which JSON.parse rejects.
+            const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
             config = { ...config, ...parsed };
             log(`config loaded. username present: ${config.username ? 'yes' : 'no'}`);
             log(`config flow: ${config.flow || 'missing'}`);
         } catch (error) {
+            configError = error.message;
             log(`config parse error: ${error.message}`);
         }
     }
+    config.configError = configError;
 
     if (config.authTitle === 'Muted Voice' || !config.authTitle) {
         delete config.authTitle;
@@ -125,7 +129,8 @@ function loadConfig() {
     if (!Number.isFinite(config.partyAcceptDelayMs) || config.partyAcceptDelayMs < 0) config.partyAcceptDelayMs = DEFAULT_CONFIG.partyAcceptDelayMs;
     if (!Number.isInteger(config.maxChatQueue) || config.maxChatQueue < 1) config.maxChatQueue = DEFAULT_CONFIG.maxChatQueue;
     config.host = String(config.host || DEFAULT_CONFIG.host).trim() || DEFAULT_CONFIG.host;
-    config.fallbackHost = String(config.fallbackHost || DEFAULT_CONFIG.fallbackHost).trim();
+    // An empty fallbackHost turns the fallback connection off.
+    config.fallbackHost = String(config.fallbackHost ?? DEFAULT_CONFIG.fallbackHost).trim();
     config.partyOwnerUsername = normalizeMinecraftUsername(
         config.partyOwnerUsername || config.partyOwner || config.allowedPartyOwner || ''
     );
@@ -154,6 +159,8 @@ const clients = new Set();
 const recentPrivateMessages = new Map();
 const recentPartyInviteAccepts = new Map();
 const PARTY_INVITE_DEDUPE_MS = 1500;
+const ORPHAN_EXIT_MS = 15000;
+let orphanTimer = null;
 const pendingPrivateSends = [];
 
 function send(socket, payload) {
@@ -384,6 +391,22 @@ function stripMinecraftFormatting(text) {
   return String(text || '').replace(/\u00a7[0-9A-FK-OR]/gi, '');
 }
 
+// Kick reasons arrive as a JSON chat component. Show the player its text.
+function kickReasonText(reason) {
+  const collect = (node) => {
+    if (typeof node === 'string') return node;
+    if (Array.isArray(node)) return node.map(collect).join('');
+    if (!node || typeof node !== 'object') return '';
+    return `${node.text || node.translate || ''}${collect(node.extra)}`;
+  };
+  let parsed = reason;
+  if (typeof reason === 'string') {
+    try { parsed = JSON.parse(reason); } catch (_) { /* plain text reason */ }
+  }
+  const text = stripMinecraftFormatting(collect(parsed)).replace(/\s+/g, ' ').trim();
+  return text || (typeof reason === 'string' ? reason : JSON.stringify(reason));
+}
+
 function privateMessageFromText(text) {
   const clean = stripMinecraftFormatting(text).replace(/\s+/g, ' ').trim();
   const match = clean.match(/^(From|To)\s+(?:(\[[^\]]+\])\s+)?([A-Za-z0-9_]{1,16}):\s*(.+)$/i);
@@ -506,6 +529,11 @@ function createBot(useFallback = false) {
     reportAllStatus();
     return;
   }
+    if (config.configError) {
+        clearAuthPrompt();
+        setStatus('error', 'mutedVoiceBot.config.json is not valid JSON');
+        return;
+    }
     if (!config.username) {
         const configPath = path.join(__dirname, 'mutedVoiceBot.config.json');
 
@@ -590,11 +618,10 @@ function createBot(useFallback = false) {
   const currentBot = bot;
   const isCurrent = () => bot === currentBot && generation === botGeneration;
   let loggedIn = false;
-  let kicked = false;
+  let kickMessage = '';
+  let lastError = null;
 
-  const retryWithFallback = (reason) => {
-    if (!isCurrent() || stopping || loggedIn || kicked || !canUseFallback) return false;
-
+  const discardBot = () => {
     bot = null;
     ++botGeneration;
     resetChatState();
@@ -602,8 +629,14 @@ function createBot(useFallback = false) {
     try {
       currentBot.end();
     } catch (_) {
-      // The failed primary connection may already be closed.
+      // The failed connection may already be closed.
     }
+  };
+
+  const retryWithFallback = (reason) => {
+    if (!isCurrent() || stopping || loggedIn || kickMessage || !canUseFallback) return false;
+
+    discardBot();
 
     const detail = reason ? `: ${String(reason)}` : '';
     log(`connection to ${targetHost} failed before login${detail}; retrying via ${fallbackHost}`);
@@ -629,17 +662,23 @@ function createBot(useFallback = false) {
   });
   bot.on('kicked', (reason) => {
     if (!isCurrent() || stopping) return;
-    kicked = true;
-    const text = typeof reason === 'string' ? reason : JSON.stringify(reason);
+    kickMessage = `kicked: ${kickReasonText(reason)}`;
     clearAuthPrompt();
-    setStatus('error', `kicked: ${text}`);
-    log(`kicked: ${text}`);
+    setStatus('error', kickMessage);
   });
   bot.on('error', (error) => {
     if (!isCurrent() || stopping) return;
     log(`bot error host=${targetHost}: ${error.stack || error.message}`);
     if (retryWithFallback(error.message)) return;
-    clearAuthPrompt();
+    if (kickMessage) return;
+    if (loggedIn) {
+      // Unreadable packets are reported here while the connection stays up, so
+      // the bot is still online. A lost connection sends 'end' right after.
+      lastError = { message: error.message, at: Date.now() };
+      return;
+    }
+    // A failed sign in never sends 'end'. Drop the bot so it can be started again.
+    discardBot();
     setStatus('error', error.message);
   });
   bot.on('end', (reason) => {
@@ -649,7 +688,10 @@ function createBot(useFallback = false) {
     ++botGeneration;
     resetChatState();
     clearAuthPrompt();
+    const failure = kickMessage ||
+      (lastError && Date.now() - lastError.at < 1000 ? lastError.message : '');
     if (stopping) setStatus('offline');
+    else if (failure) setStatus('error', failure);
     else setStatus('offline', reason ? String(reason) : 'disconnected');
   });
 }
@@ -713,6 +755,14 @@ function signOut() {
   }
 }
 
+function shutdownProcess() {
+  stopBot();
+  setTimeout(() => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1000).unref();
+  }, 250).unref();
+}
+
 function handleCommand(socket, command) {
   switch (command.cmd) {
     case 'start':
@@ -747,12 +797,8 @@ function handleCommand(socket, command) {
       send(socket, { type: 'ok', status, message: 'party owner updated' });
       break;
     case 'shutdown':
-      stopBot();
+      shutdownProcess();
       send(socket, { type: 'ok', status: 'offline', message: 'shutdown' });
-      setTimeout(() => {
-        server.close(() => process.exit(0));
-        setTimeout(() => process.exit(0), 1000).unref();
-      }, 250).unref();
       break;
     default:
       send(socket, { type: 'error', status, message: `unknown command: ${command.cmd || ''}` });
@@ -762,6 +808,8 @@ function handleCommand(socket, command) {
 
 const server = net.createServer((socket) => {
   clients.add(socket);
+  if (orphanTimer) clearTimeout(orphanTimer);
+  orphanTimer = null;
   socket.setEncoding('utf8');
   reportStatus(socket);
 
@@ -777,8 +825,18 @@ const server = net.createServer((socket) => {
       const line = buffer.slice(0, newline).trim();
       buffer = buffer.slice(newline + 1);
       if (line) {
+        let command;
         try {
-          handleCommand(socket, JSON.parse(line));
+          command = JSON.parse(line);
+        } catch (_) {
+          // Only the mod speaks here, always in JSON. Anything else can be a web
+          // page posting to this port, so nothing after this line may run.
+          log('closed a control connection that did not send JSON');
+          socket.destroy();
+          return;
+        }
+        try {
+          handleCommand(socket, command);
         } catch (error) {
           send(socket, { type: 'error', status, message: `bad command: ${error.message}` });
         }
@@ -788,7 +846,16 @@ const server = net.createServer((socket) => {
   });
 
   socket.on('error', (error) => log(`control socket error: ${error.message}`));
-  socket.on('close', () => clients.delete(socket));
+  socket.on('close', () => {
+    clients.delete(socket);
+    if (clients.size > 0 || orphanTimer) return;
+    // The game is gone when it closes without unloading the mod. Do not leave
+    // the account online with nothing in control of it.
+    orphanTimer = setTimeout(() => {
+      log('no control connection left; shutting down');
+      shutdownProcess();
+    }, ORPHAN_EXIT_MS);
+  });
 });
 
 server.on('error', (error) => {
