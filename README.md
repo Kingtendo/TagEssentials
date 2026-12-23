@@ -90,6 +90,11 @@ npm ci --omit=dev
 
 Authentication data is written to `.mineflayer-auth` and configuration to
 `mutedVoiceBot.config.json`. Both are ignored by Git and must remain private.
+
+If `mc.hypixel.net` cannot be reached, the helper retries once through the
+`fallbackHost` in that config, a third party relay. Set it to `""` to turn the
+fallback off.
+
 The standalone maintainer build handles this runtime setup automatically.
 
 ## Optional Public Helpers backend
