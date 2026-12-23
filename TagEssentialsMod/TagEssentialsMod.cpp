@@ -3417,10 +3417,10 @@ std::string FormatTimerText(double secondsRemaining) {
     char buf[24] = {};
     int decimals = NormalizeTimerDecimalPlaces(g_guiTimerDecimalPlaces);
     if (decimals <= 0) {
-        sprintf_s(buf, "%d", (int)std::ceil(clampedSeconds));
+        snprintf(buf, sizeof(buf), "%d", (int)std::ceil(clampedSeconds));
     }
     else {
-        sprintf_s(buf, "%.*f", decimals, clampedSeconds);
+        snprintf(buf, sizeof(buf), "%.*f", decimals, clampedSeconds);
     }
     return buf;
 }
@@ -4284,6 +4284,8 @@ std::string ExtractSeconds(const std::string& line, char& colorCode) {
     return "";
 }
 
+constexpr double kMaxTimerSeconds = 99999.0;
+
 // Reads the countdown from a scoreboard timer line, keeping any decimal part.
 // Prime Tag can show "12.34s"; reading only the whole "12" left the overlay up
 // to a second ahead of the server.
@@ -4315,6 +4317,8 @@ bool ExtractTimerSeconds(const std::string& line, double& seconds, bool& hasDeci
                 scale *= 0.1;
             }
         }
+        // The text comes from the server; anything this long is no countdown.
+        if (value > kMaxTimerSeconds) return false;
         seconds = value;
         return true;
     }
@@ -4483,10 +4487,6 @@ bool InjectLocalChatJson(JNIEnv* env, const std::string& json) {
     env->DeleteLocalRef(guiIngame);
     env->DeleteLocalRef(mc);
     return ok;
-}
-
-bool InjectLocalChatJson(const std::string& json) {
-    return InjectLocalChatJson(g_env, json);
 }
 
 void FlushMutedVoiceLocalChatQueue(JNIEnv* env) {
@@ -7194,51 +7194,72 @@ bool IsSlownessAlertMessage(const std::string& text) {
     return ToLowerAscii(text).find("you got lucky and applied slowness") != std::string::npos;
 }
 
-bool PlayConfiguredAlertSound(int soundId, float volume) {
-    if (!g_env || !InitSpeedSlownessJNI()) return false;
+// Minecraft's sound and chat lists are not thread safe. The mod's own thread
+// only marks these; RunPendingClientThreadWork plays them on the game thread.
+volatile LONG g_pendingSpeed3AlertSound = 0;
+volatile LONG g_pendingSlownessAlertSound = 0;
 
-    jobject mc = GetMinecraftClientForAlerts();
+bool PlayConfiguredAlertSound(JNIEnv* env, int soundId, float volume) {
+    jobject mc = GetMinecraftClientForAlerts(env);
     if (!mc) return false;
 
-    jobject player = g_env->GetObjectField(mc, g_speedSlownessJNI.fThePlayer);
-    g_env->DeleteLocalRef(mc);
-    if (!player || g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        if (player) g_env->DeleteLocalRef(player);
+    jobject player = env->GetObjectField(mc, g_speedSlownessJNI.fThePlayer);
+    env->DeleteLocalRef(mc);
+    if (!player || env->ExceptionCheck()) {
+        env->ExceptionClear();
+        if (player) env->DeleteLocalRef(player);
         return false;
     }
 
-    jstring soundName = g_env->NewStringUTF(GetAlertSoundName(soundId));
-    if (!soundName || g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        if (soundName) g_env->DeleteLocalRef(soundName);
-        g_env->DeleteLocalRef(player);
+    jstring soundName = env->NewStringUTF(GetAlertSoundName(soundId));
+    if (!soundName || env->ExceptionCheck()) {
+        env->ExceptionClear();
+        if (soundName) env->DeleteLocalRef(soundName);
+        env->DeleteLocalRef(player);
         return false;
     }
 
-    g_env->CallVoidMethod(
+    env->CallVoidMethod(
         player,
         g_speedSlownessJNI.mEntityPlaySound,
         soundName,
         (jfloat)ClampFloat(volume, kAlertVolumeMin, kAlertVolumeMax),
         1.0f);
 
-    bool ok = !g_env->ExceptionCheck();
-    if (!ok) g_env->ExceptionClear();
+    bool ok = !env->ExceptionCheck();
+    if (!ok) env->ExceptionClear();
 
-    g_env->DeleteLocalRef(soundName);
-    g_env->DeleteLocalRef(player);
+    env->DeleteLocalRef(soundName);
+    env->DeleteLocalRef(player);
     return ok;
+}
+
+// Runs on the game thread, between two frames.
+void RunPendingClientThreadWork() {
+    const bool speed3Alert = InterlockedExchange(&g_pendingSpeed3AlertSound, 0) != 0;
+    const bool slownessAlert = InterlockedExchange(&g_pendingSlownessAlertSound, 0) != 0;
+    bool hasLocalChat = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mutedVoiceLocalChatMutex);
+        hasLocalChat = !g_mutedVoiceLocalChatJsonQueue.empty();
+    }
+    if (!speed3Alert && !slownessAlert && !hasLocalChat) return;
+
+    JNIEnv* env = GetJNIEnvForCurrentThread();
+    if (!env || env->ExceptionCheck()) return;
+    if (speed3Alert) PlayConfiguredAlertSound(env, g_speed3Sound, g_speed3Volume);
+    if (slownessAlert) PlayConfiguredAlertSound(env, g_slownessSound, g_slownessVolume);
+    if (hasLocalChat) FlushMutedVoiceLocalChatQueue(env);
 }
 
 void HandleChatAlertMessage(const std::string& text, bool allowAlerts) {
     if (!allowAlerts || text.empty()) return;
 
     if (IsSpeed3AlertMessage(text)) {
-        PlayConfiguredAlertSound(g_speed3Sound, g_speed3Volume);
+        InterlockedExchange(&g_pendingSpeed3AlertSound, 1);
     }
     if (IsSlownessAlertMessage(text)) {
-        PlayConfiguredAlertSound(g_slownessSound, g_slownessVolume);
+        InterlockedExchange(&g_pendingSlownessAlertSound, 1);
     }
 }
 
@@ -8435,6 +8456,7 @@ void ShutdownMutedVoicePacketFilter() {
 
     if (!RedefineMutedVoiceS02PacketChat(g_env, g_mutedVoiceOriginalS02PacketBytes, "S02PacketChat muted voice packet filter restore")) {
         DebugLog("Muted Voice packet filter restore failed during shutdown");
+        return;
     }
 
     InterlockedExchange(&g_mutedVoicePacketFilterInstalled, 0);
@@ -14564,15 +14586,41 @@ volatile LONG g_timerCaptureFrameDrawn = 0;
 LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 void EnsureWndProcHooked(HWND candidateHwnd = nullptr);
 
-void ResetBlendFuncSeparatePatchState() {
-    if (g_realGlBlendFuncSeparateProc || g_glBlendPatchedContext) {
-        DebugLog("ResetBlendFuncSeparatePatchState oldRealProc=%p oldContext=%p", g_realGlBlendFuncSeparateProc, g_glBlendPatchedContext);
+// Hook calls that have not returned to the game yet. The DLL and the MinHook
+// trampolines may only be freed once this is zero: the real SwapBuffers call
+// alone can take a whole frame.
+volatile LONG g_activeHookCalls = 0;
+
+struct HookCallGuard {
+    HookCallGuard() { InterlockedIncrement(&g_activeHookCalls); }
+    ~HookCallGuard() { InterlockedDecrement(&g_activeHookCalls); }
+};
+
+// Call after the hooks are disabled. Returns false if a call is still running,
+// in which case neither the trampolines nor the DLL may be freed.
+bool WaitForHookCallsToFinish(DWORD timeoutMs) {
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    for (;;) {
+        const bool wasIdle = InterlockedCompareExchange(&g_activeHookCalls, 0, 0) == 0;
+        // A thread can be a few instructions before or after the counter.
+        Sleep(50);
+        if (wasIdle && InterlockedCompareExchange(&g_activeHookCalls, 0, 0) == 0) return true;
+        if (GetTickCount64() >= deadline) return false;
     }
-    g_realGlBlendFuncSeparateProc = nullptr;
+}
+
+// Forgets which context was patched so the next frame checks again. The real
+// function stays known: LWJGL keeps calling the hook until it is restored, and
+// without it every blend call would be dropped.
+void ResetBlendFuncSeparatePatchState() {
+    if (g_glBlendPatchedContext) {
+        DebugLog("ResetBlendFuncSeparatePatchState realProc=%p oldContext=%p", g_realGlBlendFuncSeparateProc, g_glBlendPatchedContext);
+    }
     g_glBlendPatchedContext = nullptr;
 }
 
 void APIENTRY hk_glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {
+    HookCallGuard callGuard;
     glBlendFuncSeparate_t realProc = g_realGlBlendFuncSeparateProc;
     if (!realProc) return;
     if (InterlockedCompareExchange(&g_shutdownRequested, 0, 0) != 0) {
@@ -14590,6 +14638,7 @@ void APIENTRY hk_glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenu
 }
 
 void APIENTRY hk_glOrtho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdouble zNear, GLdouble zFar) {
+    HookCallGuard callGuard;
     bool isHudProjection = IsLikelyHudOrthoProjection(left, right, bottom, top, zNear, zFar);
     o_glOrtho(left, right, bottom, top, zNear, zFar);
 
@@ -14750,18 +14799,27 @@ void EnsureBlendFuncSeparatePatched() {
     }
 }
 
+// Set when another program subclassed the game window after the mod. Its
+// procedure still calls HookedWndProc, so the DLL has to stay loaded.
+bool g_wndProcLeftInChain = false;
+
 void UnhookWndProc() {
     if (g_hookedHwnd && o_wndProc && IsWindow(g_hookedHwnd)) {
         WNDPROC cur = (WNDPROC)GetWindowLongPtrA(g_hookedHwnd, GWLP_WNDPROC);
         if (cur == HookedWndProc) {
             SetWindowLongPtrA(g_hookedHwnd, GWLP_WNDPROC, (LONG_PTR)o_wndProc);
         }
+        else {
+            g_wndProcLeftInChain = true;
+            DebugLog("UnhookWndProc left in chain hwnd=%p currentWndProc=%p", g_hookedHwnd, cur);
+        }
     }
     if (g_hookedHwnd || o_wndProc) {
         DebugLog("UnhookWndProc hwnd=%p wndProc=%p", g_hookedHwnd, o_wndProc);
     }
+    // o_wndProc stays set: a message that is already inside HookedWndProc, or
+    // one passed on by another program, still has to reach the game.
     g_hookedHwnd = nullptr;
-    o_wndProc = nullptr;
 }
 
 void ShutdownGuiThread() {
@@ -14822,6 +14880,7 @@ bool IsSafeClearForTextureMaintenance() {
 }
 
 void APIENTRY hk_glClear(GLbitfield mask) {
+    HookCallGuard callGuard;
     if (InterlockedCompareExchange(&g_shutdownRequested, 0, 0) != 0) {
         o_glClear(mask);
         return;
@@ -14854,7 +14913,7 @@ void APIENTRY hk_glClear(GLbitfield mask) {
     o_glClear(mask);
 }
 
-BOOL WINAPI hk_SwapBuffers(HDC hdc) {
+BOOL HandleSwapBuffers(HDC hdc) {
     static bool s_lastSwapWasInvalid = false;
     static HDC s_lastInvalidSwapDC = nullptr;
     static HDC s_lastInvalidCurrentDC = nullptr;
@@ -14893,6 +14952,7 @@ BOOL WINAPI hk_SwapBuffers(HDC hdc) {
     }
 
     __try {
+        RunPendingClientThreadWork();
         if (g_guiTimerCrosshairMode) EnsureBlendFuncSeparatePatched();
 
         HWND hwnd = WindowFromDC(currentDC);
@@ -14925,6 +14985,12 @@ BOOL WINAPI hk_SwapBuffers(HDC hdc) {
     return result;
 }
 
+// Separate from HandleSwapBuffers because __try rules out C++ destructors.
+BOOL WINAPI hk_SwapBuffers(HDC hdc) {
+    HookCallGuard callGuard;
+    return HandleSwapBuffers(hdc);
+}
+
 static bool s_resizing = false;
 static float s_resizeStartDist = 0.0f;
 static float s_resizeStartScale = 0.0f;
@@ -14937,6 +15003,8 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         ~HookDepthGuard() { if (depth) --(*depth); }
     };
 
+    HookCallGuard callGuard;
+    const WNDPROC nextProc = o_wndProc;
     ++s_hookDepth;
     HookDepthGuard depthGuard(&s_hookDepth);
     if (s_hookDepth > 32) {
@@ -14945,7 +15013,7 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     }
 
     if (InterlockedCompareExchange(&g_shutdownRequested, 0, 0) != 0) {
-        return o_wndProc ? CallWindowProcA(o_wndProc, hwnd, msg, wParam, lParam) : DefWindowProcA(hwnd, msg, wParam, lParam);
+        return nextProc ? CallWindowProcA(nextProc, hwnd, msg, wParam, lParam) : DefWindowProcA(hwnd, msg, wParam, lParam);
     }
 
     if (ShouldLogWindowMessage(msg, wParam)) {
@@ -14958,8 +15026,8 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
     }
 
-    float mx = (float)LOWORD(lParam);
-    float my = (float)HIWORD(lParam);
+    float mx = (float)(short)LOWORD(lParam);
+    float my = (float)(short)HIWORD(lParam);
     if (msg == WM_MOUSEMOVE) { g_mouseX = mx; g_mouseY = my; }
 
     std::string timerDisplay;
@@ -14976,7 +15044,7 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
     switch (msg) {
     case WM_NCDESTROY: {
-        LRESULT result = o_wndProc ? CallWindowProcA(o_wndProc, hwnd, msg, wParam, lParam) : DefWindowProcA(hwnd, msg, wParam, lParam);
+        LRESULT result = nextProc ? CallWindowProcA(nextProc, hwnd, msg, wParam, lParam) : DefWindowProcA(hwnd, msg, wParam, lParam);
         if (hwnd == g_hookedHwnd) {
             DebugLog("HookedWndProc WM_NCDESTROY clearing hooked hwnd=%p", hwnd);
             g_hookedHwnd = nullptr;
@@ -15005,6 +15073,11 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
         break;
     case WM_MOUSEMOVE:
+        if ((s_resizing || g_config.dragging) && (wParam & MK_LBUTTON) == 0) {
+            // The button was released outside the game window.
+            s_resizing = false; g_config.dragging = false;
+            g_config.Save(kTimerOverlayConfigPath);
+        }
         if (s_resizing) {
             float dx = mx - g_config.GetX(g_screenW), dy = my - g_config.GetY(g_screenH);
             float newDist = sqrtf(dx * dx + dy * dy);
@@ -15025,7 +15098,7 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
         break;
     }
-    return o_wndProc ? CallWindowProcA(o_wndProc, hwnd, msg, wParam, lParam) : DefWindowProcA(hwnd, msg, wParam, lParam);
+    return nextProc ? CallWindowProcA(nextProc, hwnd, msg, wParam, lParam) : DefWindowProcA(hwnd, msg, wParam, lParam);
 }
 
 void EnsureWndProcHooked(HWND candidateHwnd) {
@@ -15050,6 +15123,8 @@ void EnsureWndProcHooked(HWND candidateHwnd) {
     if (hwnd != g_hookedHwnd) {
         WNDPROC previousProc = (WNDPROC)GetWindowLongPtrA(hwnd, GWLP_WNDPROC);
         if (previousProc != HookedWndProc) {
+            // Known before the swap, so the first message is not lost.
+            o_wndProc = previousProc;
             SetLastError(ERROR_SUCCESS);
             LONG_PTR replaced = SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)HookedWndProc);
             DWORD error = GetLastError();
@@ -19546,8 +19621,17 @@ void RunLunarNametagTimerSmokeTest() {
         startSampleReady && endSampleReady ? 1 : 0);
 }
 
-void ShutdownInjectedJavaCallbacks() {
-    if (g_env) {
+// True once no patched Java class calls the mod's native methods any more.
+bool AreJavaHooksRestored() {
+    return !g_publicWinsRenderedNameHookPatched &&
+        !g_publicWinsScoreboardFormatHookPatched &&
+        !g_publicWinsTabHookPatched &&
+        !g_nameTagHookPatched &&
+        InterlockedCompareExchange(&g_mutedVoicePacketFilterInstalled, 0, 0) == 0;
+}
+
+void ShutdownInjectedJavaCallbacks(bool unregisterNatives) {
+    if (g_env && unregisterNatives) {
         jclass helperClasses[] = {
             g_nameTagHelperClass,
             g_publicWinsScoreFormatHelperClass,
@@ -19573,7 +19657,7 @@ void ShutdownInjectedJavaCallbacks() {
         g_jvmti->SetEventCallbacks(&callbacks, sizeof(callbacks));
         g_sharedClassFileHookInstalled = false;
     }
-    DebugLog("Injected Java native bindings and JVMTI callbacks disabled");
+    DebugLog("Injected Java callbacks disabled nativesUnregistered=%d", unregisterNatives ? 1 : 0);
 }
 
 DWORD WINAPI MainThread(LPVOID lpParam) {
@@ -19615,6 +19699,7 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
     InitSpeedSlownessJNI();
     InitTntVisualJNI();
     InitMutedVoiceChatJNI(g_env);
+    InitMutedVoiceLocalChatJNI(g_env);
     if (g_guiPublicWinsEnabled) {
         StartPublicWinsWorker();
     }
@@ -19983,7 +20068,6 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
             }
 
             PollSpeedSlownessChatAlerts(g_guiSpeedSlownessEnabled);
-            FlushMutedVoiceLocalChatQueue(g_env);
         }
         Sleep(1);
     }
@@ -20020,7 +20104,11 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
     // UI timeout. Keep the DLL mapped if a wait fails for any reason.
     bool publicWinsStopped = StopPublicWinsWorker(INFINITE);
     ShutdownMutedVoicePacketFilter();
-    ShutdownInjectedJavaCallbacks();
+    const bool javaHooksRestored = AreJavaHooksRestored();
+    // A thread stopped inside an old patched method still calls its native
+    // helper once, so let those calls finish before the helpers disappear.
+    Sleep(200);
+    ShutdownInjectedJavaCallbacks(javaHooksRestored);
     bool mutedVoiceStopped = StopMutedVoiceWorker(INFINITE);
     bool signOutStopped = JoinMutedVoiceSignOutThread();
     bool blendPointersRestored = RestoreBlendFuncSeparatePatches(g_env);
@@ -20038,13 +20126,20 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
     MH_DisableHook(MH_ALL_HOOKS);
     UnhookWndProc();
     ShutdownGuiThread();
-    MH_Uninitialize();
+    const bool hookCallsFinished = WaitForHookCallsToFinish(5000);
+    if (hookCallsFinished) MH_Uninitialize();
     SetUnhandledExceptionFilter(g_prevUnhandledExceptionFilter);
     DebugLog("MainThread shutdown complete restoring previous exception filter=%p", g_prevUnhandledExceptionFilter);
     ReleaseSpeedTransitionDiagnosticJNI();
     if (g_jvm) g_jvm->DetachCurrentThread();
-    if (!publicWinsStopped || !mutedVoiceStopped || !signOutStopped || !blendPointersRestored) {
-        DebugLog("DLL retained: worker shutdown or crosshair pointer restoration was not confirmed");
+    if (!publicWinsStopped || !mutedVoiceStopped || !signOutStopped || !blendPointersRestored ||
+        !javaHooksRestored || !hookCallsFinished || g_wndProcLeftInChain) {
+        DebugLog("DLL retained: workersStopped=%d blendRestored=%d javaRestored=%d hookCallsFinished=%d windowReleased=%d",
+            publicWinsStopped && mutedVoiceStopped && signOutStopped ? 1 : 0,
+            blendPointersRestored ? 1 : 0,
+            javaHooksRestored ? 1 : 0,
+            hookCallsFinished ? 1 : 0,
+            g_wndProcLeftInChain ? 0 : 1);
         return 0;
     }
     FreeLibraryAndExitThread((HMODULE)lpParam, 0);
