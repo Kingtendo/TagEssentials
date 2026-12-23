@@ -3445,6 +3445,10 @@ volatile LONG g_runtimeClassCaptureEnabled = 0;
 jclass g_runtimeClassCaptureTarget = nullptr;
 std::vector<unsigned char> g_runtimeCapturedClassBytes;
 
+// Looking up a missing name scans every loaded class, so a failed setup is only
+// tried again once a second.
+constexpr ULONGLONG kJniInitRetryMs = 1000;
+
 struct ScoreboardJNIContext {
     jclass mcClass = nullptr;
     jclass objectiveClass = nullptr;
@@ -3500,9 +3504,11 @@ struct ScoreboardJNIContext {
     jmethodID mGameProfileGetName = nullptr;
     jmethodID mGameProfileGetId = nullptr;
     jmethodID mUuidToString = nullptr;
+    jmethodID mEntityIsInvisible = nullptr;
     jobject hiddenSidebarScoreboard = nullptr;
     jobject hiddenSidebarObjectives[kScoreboardDisplaySlotCount] = {};
     std::vector<jobject> hiddenSidebarScores[kScoreboardDisplaySlotCount];
+    ULONGLONG lastAttemptMs = 0;
     bool inited = false;
     bool failed = false;
 };
@@ -3564,12 +3570,31 @@ const RuntimeNameTables& GetRuntimeNameTables() {
 
 bool AttachToJVM();
 
-jclass FindLoadedClassBySignature(JNIEnv* env, const char* name) {
-    if (!env || !name || !g_jvm) return nullptr;
+std::mutex g_classQueryJvmtiMutex;
+jvmtiEnv* g_classQueryJvmti = nullptr;
 
-    jvmtiEnv* jvmti = nullptr;
-    jint res = g_jvm->GetEnv(reinterpret_cast<void**>(&jvmti), JVMTI_VERSION_1_0);
-    if (res != JNI_OK || !jvmti) return nullptr;
+// Every GetEnv call for JVMTI creates a new environment that stays in the JVM,
+// so all class queries share one.
+jvmtiEnv* GetClassQueryJvmti() {
+    std::lock_guard<std::mutex> lock(g_classQueryJvmtiMutex);
+    if (!g_classQueryJvmti && g_jvm &&
+        g_jvm->GetEnv(reinterpret_cast<void**>(&g_classQueryJvmti), JVMTI_VERSION_1_0) != JNI_OK) {
+        g_classQueryJvmti = nullptr;
+    }
+    return g_classQueryJvmti;
+}
+
+void DisposeClassQueryJvmti() {
+    std::lock_guard<std::mutex> lock(g_classQueryJvmtiMutex);
+    if (g_classQueryJvmti) g_classQueryJvmti->DisposeEnvironment();
+    g_classQueryJvmti = nullptr;
+}
+
+jclass FindLoadedClassBySignature(JNIEnv* env, const char* name) {
+    if (!env || !name) return nullptr;
+
+    jvmtiEnv* jvmti = GetClassQueryJvmti();
+    if (!jvmti) return nullptr;
 
     std::string wantedSignature;
     if (name[0] == '[') {
@@ -3586,8 +3611,14 @@ jclass FindLoadedClassBySignature(JNIEnv* env, const char* name) {
     jvmtiError err = jvmti->GetLoadedClasses(&classCount, &classes);
     if (err != JVMTI_ERROR_NONE || !classes) return nullptr;
 
+    // GetLoadedClasses returns one local reference per loaded class. The mod's
+    // own thread never returns to Java, so each one has to be released here.
     jclass match = nullptr;
     for (jint i = 0; i < classCount; ++i) {
+        if (match) {
+            env->DeleteLocalRef(classes[i]);
+            continue;
+        }
         char* signature = nullptr;
         err = jvmti->GetClassSignature(classes[i], &signature, nullptr);
         if (err == JVMTI_ERROR_NONE && signature) {
@@ -3599,12 +3630,12 @@ jclass FindLoadedClassBySignature(JNIEnv* env, const char* name) {
                     env->ExceptionClear();
                     match = nullptr;
                 }
-                break;
             }
         }
         else if (signature) {
             jvmti->Deallocate(reinterpret_cast<unsigned char*>(signature));
         }
+        env->DeleteLocalRef(classes[i]);
     }
 
     jvmti->Deallocate(reinterpret_cast<unsigned char*>(classes));
@@ -3657,12 +3688,10 @@ std::string TranslateLunarDescriptor(const char* descriptor) {
 }
 
 std::string GetRuntimeClassName(jclass targetClass) {
-    if (!targetClass || !g_jvm) return "";
+    if (!targetClass) return "";
 
-    jvmtiEnv* jvmti = nullptr;
-    if (g_jvm->GetEnv(reinterpret_cast<void**>(&jvmti), JVMTI_VERSION_1_0) != JNI_OK || !jvmti) {
-        return "";
-    }
+    jvmtiEnv* jvmti = GetClassQueryJvmti();
+    if (!jvmti) return "";
 
     char* signature = nullptr;
     if (jvmti->GetClassSignature(targetClass, &signature, nullptr) != JVMTI_ERROR_NONE || !signature) {
@@ -5078,6 +5107,9 @@ void UpdateTagScoreboardVisibility(bool shouldHide) {
 
 bool InitScoreboardJNI() {
     if (g_scoreboardJNI.failed) {
+        if (GetTickCount64() - g_scoreboardJNI.lastAttemptMs < kJniInitRetryMs) return false;
+        if (g_scoreboardJNI.mcClass && g_env) g_env->DeleteGlobalRef(g_scoreboardJNI.mcClass);
+        g_scoreboardJNI.mcClass = nullptr;
         g_scoreboardJNI.failed = false;
         g_scoreboardJNI.inited = false;
     }
@@ -5085,6 +5117,7 @@ bool InitScoreboardJNI() {
     if (!g_env) return false;
 
     g_scoreboardJNI.inited = true;
+    g_scoreboardJNI.lastAttemptMs = GetTickCount64();
 
     jclass mcClassLocal = FindClassLoose(g_env, "ave");
     if (!mcClassLocal) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
@@ -5261,6 +5294,11 @@ bool InitScoreboardJNI() {
     jclass wnClass = FindClassLoose(g_env, "wn");
     if (!wnClass) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
     g_scoreboardJNI.mPlayerGetProfile = GetMethodIDCompat(g_env, wnClass, "cd", "()Lcom/mojang/authlib/GameProfile;");
+    if (!IsRemappedClient()) {
+        // Entity.isInvisible, for the fallback team that only Badlion uses.
+        g_scoreboardJNI.mEntityIsInvisible = GetMethodIDCompat(g_env, wnClass, "ax", "()Z");
+        if (!g_scoreboardJNI.mEntityIsInvisible) g_env->ExceptionClear();
+    }
     g_env->DeleteLocalRef(wnClass);
     if (!g_scoreboardJNI.mPlayerGetProfile) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
 
@@ -5600,6 +5638,11 @@ jobject FindOrCreateFallbackTeam(jobject scoreboard) {
             if (team) g_env->DeleteLocalRef(team);
             team = nullptr;
         }
+        if (team && g_scoreboardJNI.fTeamSeeFriendlyInvisibles) {
+            // On by default, and it would show invisible teammates.
+            g_env->SetBooleanField(team, g_scoreboardJNI.fTeamSeeFriendlyInvisibles, JNI_FALSE);
+            if (g_env->ExceptionCheck()) g_env->ExceptionClear();
+        }
     }
 
     g_env->DeleteLocalRef(teamName);
@@ -5651,6 +5694,14 @@ void HealFallbackCoverage(jobject scoreboard, jobject world) {
             continue;
         }
 
+        // A team shows its members' names even while they are invisible.
+        bool invisible = g_scoreboardJNI.mEntityIsInvisible &&
+            g_env->CallBooleanMethod(player, g_scoreboardJNI.mEntityIsInvisible) == JNI_TRUE;
+        if (g_env->ExceptionCheck()) {
+            g_env->ExceptionClear();
+            invisible = false;
+        }
+
         jobject existingTeam = g_env->CallObjectMethod(scoreboard, g_scoreboardJNI.mScoreboardGetPlayersTeam, playerNameStr);
         if (g_env->ExceptionCheck()) {
             g_env->ExceptionClear();
@@ -5659,10 +5710,21 @@ void HealFallbackCoverage(jobject scoreboard, jobject world) {
         }
 
         if (!existingTeam) {
-            g_env->CallBooleanMethod(scoreboard, g_scoreboardJNI.mScoreboardAddPlayerToTeam, playerNameStr, fallbackTeamName);
-            if (g_env->ExceptionCheck()) g_env->ExceptionClear();
+            if (!invisible) {
+                g_env->CallBooleanMethod(scoreboard, g_scoreboardJNI.mScoreboardAddPlayerToTeam, playerNameStr, fallbackTeamName);
+                if (g_env->ExceptionCheck()) g_env->ExceptionClear();
+            }
         }
         else {
+            if (invisible) {
+                jstring existingName = (jstring)g_env->GetObjectField(existingTeam, g_scoreboardJNI.fTeamName);
+                const bool inFallbackTeam = JStringToUtf8(existingName) == kTimerFallbackTeamName;
+                if (existingName) g_env->DeleteLocalRef(existingName);
+                if (inFallbackTeam) {
+                    g_env->CallBooleanMethod(scoreboard, g_scoreboardJNI.mScoreboardRemovePlayerFromTeams, playerNameStr);
+                }
+                if (g_env->ExceptionCheck()) g_env->ExceptionClear();
+            }
             g_env->DeleteLocalRef(existingTeam);
         }
 
@@ -5947,6 +6009,17 @@ std::vector<std::string> GetScoreboardTeamEntries(jobject team) {
     return entries;
 }
 
+// A nametag team's member can be called "Explosion12" or "MapleLeaf". Real
+// sidebar entries are read from the sidebar itself, so such names are skipped.
+bool IsPlayerNameWithSidebarKeyword(const std::string& entry) {
+    if (!IsLikelyPlayerUsername(entry)) return false;
+    const std::string lower = ToLowerAscii(entry);
+    for (const char* keyword : { "explosion", "voidtag", "primetag", "round", "map", "players", "alive" }) {
+        if (lower.find(keyword) != std::string::npos) return true;
+    }
+    return false;
+}
+
 std::vector<std::string> GetReadableScoreboardLineCandidates(
     jobject team,
     const std::string& teamName,
@@ -5959,12 +6032,45 @@ std::vector<std::string> GetReadableScoreboardLineCandidates(
     std::vector<std::string> candidates;
     AppendUniqueString(candidates, readablePrefix + readableSuffix);
     for (const std::string& entry : GetScoreboardTeamEntries(team)) {
+        if (IsPlayerNameWithSidebarKeyword(entry)) continue;
         // Vanilla renders a scoreboard entry as team prefix + entry + suffix.
         // Hypixel normally keeps the useful text in the affixes, while Void Tag
         // can put the coloured countdown itself in the entry.
         AppendUniqueString(candidates, readablePrefix + entry + readableSuffix);
     }
     return candidates;
+}
+
+// The objective the server shows in a sidebar slot. "Disable tag scoreboard"
+// empties the slot, so fall back to the objective it took out. Without this
+// the mod would lose the countdown it reads from the hidden sidebar.
+jobject GetSidebarObjectiveForSlot(jobject scoreboard, jobjectArray displayObjectives, jsize slot) {
+    jobject objective = g_env->GetObjectArrayElement(displayObjectives, slot);
+    if (g_env->ExceptionCheck()) {
+        g_env->ExceptionClear();
+        return nullptr;
+    }
+    if (objective) return objective;
+    if (slot < 0 || slot >= kScoreboardDisplaySlotCount) return nullptr;
+
+    jobject hidden = g_scoreboardJNI.hiddenSidebarObjectives[slot];
+    if (!hidden || !IsSameJavaObject(g_env, scoreboard, g_scoreboardJNI.hiddenSidebarScoreboard)) return nullptr;
+
+    // Only while the server has not removed it in the meantime.
+    jobject byName = g_env->GetObjectField(scoreboard, g_scoreboardJNI.fObjectivesByName);
+    jobject name = g_env->GetObjectField(hidden, g_scoreboardJNI.fObjectiveName);
+    jobject registered = byName && name
+        ? g_env->CallObjectMethod(byName, g_scoreboardJNI.mMapGet, name)
+        : nullptr;
+    if (g_env->ExceptionCheck()) {
+        g_env->ExceptionClear();
+        registered = nullptr;
+    }
+    const bool stillRegistered = IsSameJavaObject(g_env, registered, hidden);
+    if (registered) g_env->DeleteLocalRef(registered);
+    if (name) g_env->DeleteLocalRef(name);
+    if (byName) g_env->DeleteLocalRef(byName);
+    return stillRegistered ? g_env->NewLocalRef(hidden) : nullptr;
 }
 
 std::vector<std::string> GetSidebarObjectiveDisplayNames() {
@@ -5978,13 +6084,15 @@ std::vector<std::string> GetSidebarObjectiveDisplayNames() {
     if (!scoreboard) return names;
 
     jobjectArray objectives = GetScoreboardDisplayObjectiveArray(scoreboard);
-    g_env->DeleteLocalRef(scoreboard);
-    if (!objectives) return names;
+    if (!objectives) {
+        g_env->DeleteLocalRef(scoreboard);
+        return names;
+    }
 
     jsize count = g_env->GetArrayLength(objectives);
     for (jsize slot = 1; slot < count; ++slot) {
         if (!IsSidebarDisplaySlot(slot)) continue;
-        jobject objective = g_env->GetObjectArrayElement(objectives, slot);
+        jobject objective = GetSidebarObjectiveForSlot(scoreboard, objectives, slot);
         if (!objective) continue;
         jstring displayName = (jstring)g_env->GetObjectField(objective, g_scoreboardJNI.fObjectiveDisplayName);
         if (!g_env->ExceptionCheck()) AppendUniqueString(names, JStringToUtf8(displayName));
@@ -5993,6 +6101,7 @@ std::vector<std::string> GetSidebarObjectiveDisplayNames() {
         g_env->DeleteLocalRef(objective);
     }
     g_env->DeleteLocalRef(objectives);
+    g_env->DeleteLocalRef(scoreboard);
     return names;
 }
 
@@ -6016,7 +6125,7 @@ std::vector<std::string> GetSidebarScoreboardLines() {
     jsize displaySlotCount = g_env->GetArrayLength(displayObjectives);
     for (jsize slot = 1; slot < displaySlotCount; ++slot) {
         if (!IsSidebarDisplaySlot(slot)) continue;
-        jobject objective = g_env->GetObjectArrayElement(displayObjectives, slot);
+        jobject objective = GetSidebarObjectiveForSlot(scoreboard, displayObjectives, slot);
         if (!objective) continue;
 
         bool duplicate = false;
@@ -6243,7 +6352,8 @@ void ApplyDefaultScoreboardTimerEdit(
         bool isExplosionLine = cleanLower.find("explosion") != std::string::npos &&
             ScoreboardLineHasTimerNumber(readableLine);
         bool isRoundFallbackLine = betweenRounds && !hasExplosionLine &&
-            cleanLower.find("round") != std::string::npos;
+            cleanLower.find("round") != std::string::npos &&
+            !TeamEntriesArePlayerUsernames(team);
         if (editedLine || (!isExplosionLine && !isRoundFallbackLine)) {
             g_env->DeleteLocalRef(team);
             continue;
@@ -6544,8 +6654,13 @@ std::string ReadExplosionTimer(
             if (!titleSignature.empty()) titleSignature += " | ";
             titleSignature += TrimAscii(StripMinecraftFormattingCodes(title));
         }
+        static ULONGLONG lastMissingTimerLogMs = 0;
+        const ULONGLONG logNowMs = GetTickCount64();
+        // Some servers animate the title text, so it is not enough that it changed.
         if (timerLine.empty() && !titleSignature.empty() &&
-            titleSignature != lastLoggedMissingTimerTitle) {
+            titleSignature != lastLoggedMissingTimerTitle &&
+            (lastMissingTimerLogMs == 0 || logNowMs - lastMissingTimerLogMs >= 10000)) {
+            lastMissingTimerLogMs = logNowMs;
             lastLoggedMissingTimerTitle = titleSignature;
             DebugLog("Timer scoreboard snapshot title=%s lines=%u teamsFallback=%d",
                 titleSignature.c_str(),
@@ -6591,6 +6706,7 @@ struct SpeedSlownessJNIContext {
     jmethodID mListGet = nullptr;
     jmethodID mListRemoveIndex = nullptr;
     jmethodID mEntityPlaySound = nullptr;
+    ULONGLONG lastAttemptMs = 0;
     bool inited = false;
     bool failed = false;
 };
@@ -6694,6 +6810,7 @@ bool RedefineMutedVoiceS02PacketChat(JNIEnv* env, const std::vector<unsigned cha
 
 bool InitSpeedSlownessJNI() {
     if (g_speedSlownessJNI.failed) {
+        if (GetTickCount64() - g_speedSlownessJNI.lastAttemptMs < kJniInitRetryMs) return false;
         g_speedSlownessJNI.failed = false;
         g_speedSlownessJNI.inited = false;
     }
@@ -6701,6 +6818,7 @@ bool InitSpeedSlownessJNI() {
     if (!g_env) return false;
 
     g_speedSlownessJNI.inited = true;
+    g_speedSlownessJNI.lastAttemptMs = GetTickCount64();
 
     jclass mcClassLocal = FindClassLoose(g_env, "ave");
     if (!mcClassLocal) { g_env->ExceptionClear(); g_speedSlownessJNI.failed = true; return false; }
@@ -8076,9 +8194,9 @@ void ProcessPendingPerspectiveRefresh() {
 
     JNIEnv* env = GetJNIEnvForCurrentThread();
     if (!env) return;
-    if (!RefreshPerspectiveRenderingWithEnv(env)) return;
-
+    // Cleared first, so a change made during the refresh is not forgotten.
     InterlockedExchange(&g_perspectiveRefreshPending, 0);
+    if (!RefreshPerspectiveRenderingWithEnv(env)) InterlockedExchange(&g_perspectiveRefreshPending, 1);
 }
 
 bool SetPerspective(int value) {
@@ -11038,7 +11156,7 @@ jstring JNICALL PublicWinsTabNameHookDispatch(JNIEnv* env, jclass, jobject netwo
     PlayerIdentity identity = GetNetworkInfoIdentityForHook(env, networkInfo);
     if (identity.name.empty()) {
         if (dispatchNumber <= 5) DebugLog("Public wins tab dispatch=%ld emptyIdentity", dispatchNumber);
-        return env->NewStringUTF("");
+        return MakePatchedDisplayString(env, nullptr, GetVanillaTabDisplayName(env, networkInfo, ""));
     }
     std::string result = GetVanillaTabDisplayName(env, networkInfo, identity.name);
     std::string originalResult = result;
@@ -13198,25 +13316,29 @@ bool EnsurePublicWinsRenderedNameHook(JNIEnv* env) {
     return true;
 }
 
+// The tab-name hook replaces the game's own formatting, so it needs this class
+// to add team colours and prefixes such as [IT] itself.
+bool EnsurePublicWinsScorePlayerTeamClass(JNIEnv* env) {
+    std::lock_guard<std::mutex> lock(g_nameTagJniMutex);
+    if (g_publicWinsScorePlayerTeamClass) return true;
+
+    jclass teamClass = FindClassLoose(env, "aul");
+    if (teamClass && !env->ExceptionCheck()) {
+        g_publicWinsScorePlayerTeamClass = (jclass)env->NewGlobalRef(teamClass);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (teamClass) env->DeleteLocalRef(teamClass);
+    if (!g_publicWinsScorePlayerTeamClass) DebugLog("ScorePlayerTeam class aul unavailable");
+    return g_publicWinsScorePlayerTeamClass != nullptr;
+}
+
 bool EnsurePublicWinsScoreboardFormatHook(JNIEnv* env) {
     if (!env) return false;
     if (g_publicWinsScoreboardFormatHookPatched) return true;
     if (g_publicWinsScoreboardFormatHookFailed) return false;
 
-    jclass teamClass = FindClassLoose(env, "aul");
-    if (!teamClass || env->ExceptionCheck()) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        if (teamClass) env->DeleteLocalRef(teamClass);
+    if (!EnsurePublicWinsScorePlayerTeamClass(env)) {
         g_publicWinsScoreboardFormatHookFailed = true;
-        DebugLog("Public wins scoreboard format hook failed finding aul");
-        return false;
-    }
-    g_publicWinsScorePlayerTeamClass = (jclass)env->NewGlobalRef(teamClass);
-    env->DeleteLocalRef(teamClass);
-    if (!g_publicWinsScorePlayerTeamClass || env->ExceptionCheck()) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        g_publicWinsScoreboardFormatHookFailed = true;
-        DebugLog("Public wins scoreboard format hook failed global-ref aul");
         return false;
     }
 
@@ -13242,7 +13364,8 @@ bool EnsurePublicWinsTabNameHook(JNIEnv* env) {
     if (!env) return false;
     if (g_publicWinsTabHookPatched) return true;
     if (g_publicWinsTabHookFailed) return false;
-    if (!EnsureNameTagHook(env) || !EnsureNameTagHelper(env)) {
+    if (!EnsurePublicWinsScorePlayerTeamClass(env) ||
+        !EnsureNameTagHook(env) || !EnsureNameTagHelper(env)) {
         g_publicWinsTabHookFailed = true;
         return false;
     }
@@ -13358,10 +13481,13 @@ struct TntVisualJNIContext {
     jobject beaconBeamResource = nullptr;
     jobject blocksAtlasResource = nullptr;
     jobject blankBeaconTexture = nullptr;
+    jobject originalBeaconTexture = nullptr;
+    jobject forcedWheatSprite = nullptr;
+    std::vector<jint> forcedWheatPixels;
     bool wheatApplied = false;
     bool beaconApplied = false;
-    ULONGLONG lastWheatRefreshMs = 0;
-    ULONGLONG lastBeaconRefreshMs = 0;
+    ULONGLONG nextWheatAttemptMs = 0;
+    ULONGLONG nextBeaconAttemptMs = 0;
     bool inited = false;
     bool failed = false;
 };
@@ -13926,11 +14052,14 @@ bool BuildMipFrameDataWithEnv(JNIEnv* env, const std::vector<jint>& pixels, jint
     frameData = nullptr;
     if (!env || width <= 0 || height <= 0) return false;
 
+    // An animated texture holds its frames below each other; use the first one.
+    const jsize framePixels = width * height;
     jsize pixelCount = (jsize)pixels.size();
-    if (pixelCount != width * height) {
+    if (pixelCount > framePixels && pixelCount % framePixels == 0) pixelCount = framePixels;
+    if (pixelCount != framePixels) {
         ULONGLONG now = GetTickCount64();
         if ((now - s_lastMipBuildDebugLogMs) >= 2000) {
-            DebugLog("Wheat mip build failed: pixelCount=%d expected=%d width=%d height=%d", (int)pixelCount, (int)(width * height), width, height);
+            DebugLog("Wheat mip build failed: pixelCount=%d expected=%d width=%d height=%d", (int)pixelCount, (int)framePixels, width, height);
             s_lastMipBuildDebugLogMs = now;
         }
         return false;
@@ -14099,9 +14228,25 @@ bool BindBlocksAtlasWithEnv(JNIEnv* env) {
     return ok;
 }
 
+// Reads the forced stage's texture once per loaded resource pack: a reload
+// creates new sprite objects.
+bool LoadForcedWheatPixelsWithEnv(JNIEnv* env, jobject sourceSprite) {
+    if (!g_tntVisualJNI.forcedWheatPixels.empty() &&
+        env->IsSameObject(sourceSprite, g_tntVisualJNI.forcedWheatSprite)) return true;
+
+    if (!LoadTexturePixelsWithEnv(env, kWheatStageTextureResourcePaths[kForcedWheatRenderStage],
+        g_tntVisualJNI.forcedWheatPixels)) return false;
+    if (g_tntVisualJNI.forcedWheatSprite) env->DeleteGlobalRef(g_tntVisualJNI.forcedWheatSprite);
+    g_tntVisualJNI.forcedWheatSprite = env->NewGlobalRef(sourceSprite);
+    return true;
+}
+
+// Returns true once at least one growth stage shows the forced texture, so the
+// caller knows there is something to restore.
 bool ApplyWheatStage1OverrideWithEnv(JNIEnv* env) {
     if (!env || !g_tntVisualJNI.inited || g_tntVisualJNI.failed) return false;
     static ULONGLONG s_lastWheatDebugLogMs = 0;
+    static int s_lastLoggedResult = -1;
 
     if (!BindBlocksAtlasWithEnv(env)) {
         ULONGLONG now = GetTickCount64();
@@ -14153,8 +14298,7 @@ bool ApplyWheatStage1OverrideWithEnv(JNIEnv* env) {
         return false;
     }
 
-    std::vector<jint> sourcePixels;
-    if (!LoadTexturePixelsWithEnv(env, kWheatStageTextureResourcePaths[kForcedWheatRenderStage], sourcePixels)) {
+    if (!LoadForcedWheatPixelsWithEnv(env, sourceSprite)) {
         ULONGLONG now = GetTickCount64();
         if ((now - s_lastWheatDebugLogMs) >= 2000) {
             DebugLog("Wheat override aborted: failed to load stage %d texture resource", kForcedWheatRenderStage);
@@ -14172,6 +14316,7 @@ bool ApplyWheatStage1OverrideWithEnv(JNIEnv* env) {
     }
 
     bool success = true;
+    bool anyUploaded = false;
     for (int i = 0; i < (int)(sizeof(stageSprites) / sizeof(stageSprites[0])); ++i) {
         jobject targetSprite = stageSprites[i];
         if (!targetSprite) {
@@ -14183,14 +14328,15 @@ bool ApplyWheatStage1OverrideWithEnv(JNIEnv* env) {
         jint targetHeight = env->CallIntMethod(targetSprite, g_tntVisualJNI.mSpriteGetHeight);
         jobjectArray frameData = nullptr;
         bool dimsOk = !env->ExceptionCheck() && targetWidth == sourceWidth && targetHeight == sourceHeight;
-        bool frameBuilt = dimsOk && BuildMipFrameDataWithEnv(env, sourcePixels, targetWidth, targetHeight, mipmapLevels, frameData);
+        bool frameBuilt = dimsOk && BuildMipFrameDataWithEnv(env, g_tntVisualJNI.forcedWheatPixels, targetWidth, targetHeight, mipmapLevels, frameData);
         bool uploadOk = frameBuilt && UploadFrameToSpriteRegion(env, targetSprite, frameData);
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
             uploadOk = false;
         }
         if (frameData) env->DeleteLocalRef(frameData);
-        if (!uploadOk) {
+        if (uploadOk) anyUploaded = true;
+        else {
             success = false;
             ULONGLONG failNow = GetTickCount64();
             if ((failNow - s_lastWheatDebugLogMs) >= 2000) {
@@ -14212,17 +14358,16 @@ bool ApplyWheatStage1OverrideWithEnv(JNIEnv* env) {
         }
     }
 
-    ULONGLONG now = GetTickCount64();
-    if ((!success || (now - s_lastWheatDebugLogMs) >= 2000) && (success || s_lastWheatDebugLogMs == 0)) {
+    if (s_lastLoggedResult != (success ? 1 : 0)) {
+        s_lastLoggedResult = success ? 1 : 0;
         std::string summary;
         AppendResolvedWheatStageSummary(env, stageSprites, (int)(sizeof(stageSprites) / sizeof(stageSprites[0])), summary);
         DebugLog("Wheat override apply success=%d source=%dx%d %s", success ? 1 : 0, sourceWidth, sourceHeight, summary.c_str());
-        s_lastWheatDebugLogMs = now;
     }
 
     ReleaseResolvedSprites(env, stageSprites, (int)(sizeof(stageSprites) / sizeof(stageSprites[0])));
     env->DeleteLocalRef(textureMap);
-    return success;
+    return anyUploaded;
 }
 
 bool RestoreWheatStageOverrideWithEnv(JNIEnv* env) {
@@ -14243,11 +14388,9 @@ bool RestoreWheatStageOverrideWithEnv(JNIEnv* env) {
 
     bool success = true;
     for (int i = 0; i < (int)(sizeof(stageSprites) / sizeof(stageSprites[0])); ++i) {
+        // A stage that is not in the atlas was never changed.
         jobject targetSprite = stageSprites[i];
-        if (!targetSprite) {
-            success = false;
-            continue;
-        }
+        if (!targetSprite) continue;
 
         jint targetWidth = env->CallIntMethod(targetSprite, g_tntVisualJNI.mSpriteGetWidth);
         jint targetHeight = env->CallIntMethod(targetSprite, g_tntVisualJNI.mSpriteGetHeight);
@@ -14327,6 +14470,10 @@ bool ApplyBeaconBeamOverrideWithEnv(JNIEnv* env) {
     bool alreadyApplied = currentTexture && env->IsSameObject(currentTexture, g_tntVisualJNI.blankBeaconTexture);
     bool ok = alreadyApplied;
     if (!alreadyApplied) {
+        // Kept for the restore, which otherwise leaves one GL texture behind
+        // every time.
+        if (g_tntVisualJNI.originalBeaconTexture) env->DeleteGlobalRef(g_tntVisualJNI.originalBeaconTexture);
+        g_tntVisualJNI.originalBeaconTexture = currentTexture ? env->NewGlobalRef(currentTexture) : nullptr;
         jboolean loaded = env->CallBooleanMethod(
             textureManager,
             g_tntVisualJNI.mTextureManagerLoadTexture,
@@ -14347,7 +14494,9 @@ bool RestoreBeaconBeamOverrideWithEnv(JNIEnv* env) {
     jobject textureManager = GetTextureManagerWithEnv(env);
     if (!textureManager) return false;
 
-    jobject simpleTexture = env->NewObject(g_tntVisualJNI.simpleTextureClass, g_tntVisualJNI.mSimpleTextureCtor, g_tntVisualJNI.beaconBeamResource);
+    jobject simpleTexture = g_tntVisualJNI.originalBeaconTexture
+        ? env->NewLocalRef(g_tntVisualJNI.originalBeaconTexture)
+        : env->NewObject(g_tntVisualJNI.simpleTextureClass, g_tntVisualJNI.mSimpleTextureCtor, g_tntVisualJNI.beaconBeamResource);
     if (!simpleTexture || env->ExceptionCheck()) {
         env->ExceptionClear();
         if (simpleTexture) env->DeleteLocalRef(simpleTexture);
@@ -14362,6 +14511,10 @@ bool RestoreBeaconBeamOverrideWithEnv(JNIEnv* env) {
         simpleTexture);
     bool ok = !env->ExceptionCheck() && loaded == JNI_TRUE;
     if (env->ExceptionCheck()) env->ExceptionClear();
+    if (ok && g_tntVisualJNI.originalBeaconTexture) {
+        env->DeleteGlobalRef(g_tntVisualJNI.originalBeaconTexture);
+        g_tntVisualJNI.originalBeaconTexture = nullptr;
+    }
 
     env->DeleteLocalRef(simpleTexture);
     env->DeleteLocalRef(textureManager);
@@ -14405,30 +14558,29 @@ void UpdateTntVisualOverridesOnRenderThread() {
         s_lastLoggedTntTagActive = tntTagActive ? 1 : 0;
     }
 
-    if (shouldApplyWheatOverride) {
-        if (!g_tntVisualJNI.wheatApplied || (now - g_tntVisualJNI.lastWheatRefreshMs) >= kTntVisualRefreshIntervalMs) {
-            if (ApplyWheatStage1OverrideWithEnv(env)) {
-                g_tntVisualJNI.wheatApplied = true;
-                g_tntVisualJNI.lastWheatRefreshMs = now;
-            }
+    // A switch between applying and restoring acts at once. Refreshes and
+    // failed attempts wait, because each one decodes and uploads textures.
+    static bool s_lastWheatDesired = false;
+    static bool s_lastBeaconDesired = false;
+    if (s_lastWheatDesired != shouldApplyWheatOverride) g_tntVisualJNI.nextWheatAttemptMs = 0;
+    if (s_lastBeaconDesired != shouldApplyBeaconOverride) g_tntVisualJNI.nextBeaconAttemptMs = 0;
+    s_lastWheatDesired = shouldApplyWheatOverride;
+    s_lastBeaconDesired = shouldApplyBeaconOverride;
+
+    if ((shouldApplyWheatOverride || g_tntVisualJNI.wheatApplied) && now >= g_tntVisualJNI.nextWheatAttemptMs) {
+        g_tntVisualJNI.nextWheatAttemptMs = now + kTntVisualRefreshIntervalMs;
+        if (shouldApplyWheatOverride) {
+            if (ApplyWheatStage1OverrideWithEnv(env)) g_tntVisualJNI.wheatApplied = true;
         }
-    }
-    else if (g_tntVisualJNI.wheatApplied && RestoreWheatStageOverrideWithEnv(env)) {
-        g_tntVisualJNI.wheatApplied = false;
-        g_tntVisualJNI.lastWheatRefreshMs = 0;
+        else if (RestoreWheatStageOverrideWithEnv(env)) g_tntVisualJNI.wheatApplied = false;
     }
 
-    if (shouldApplyBeaconOverride) {
-        if (!g_tntVisualJNI.beaconApplied || (now - g_tntVisualJNI.lastBeaconRefreshMs) >= kTntVisualRefreshIntervalMs) {
-            if (ApplyBeaconBeamOverrideWithEnv(env)) {
-                g_tntVisualJNI.beaconApplied = true;
-                g_tntVisualJNI.lastBeaconRefreshMs = now;
-            }
+    if ((shouldApplyBeaconOverride || g_tntVisualJNI.beaconApplied) && now >= g_tntVisualJNI.nextBeaconAttemptMs) {
+        g_tntVisualJNI.nextBeaconAttemptMs = now + kTntVisualRefreshIntervalMs;
+        if (shouldApplyBeaconOverride) {
+            if (ApplyBeaconBeamOverrideWithEnv(env)) g_tntVisualJNI.beaconApplied = true;
         }
-    }
-    else if (g_tntVisualJNI.beaconApplied && RestoreBeaconBeamOverrideWithEnv(env)) {
-        g_tntVisualJNI.beaconApplied = false;
-        g_tntVisualJNI.lastBeaconRefreshMs = 0;
+        else if (RestoreBeaconBeamOverrideWithEnv(env)) g_tntVisualJNI.beaconApplied = false;
     }
 
     if (restoreOnly && !g_tntVisualJNI.wheatApplied && !g_tntVisualJNI.beaconApplied) {
@@ -19657,6 +19809,7 @@ void ShutdownInjectedJavaCallbacks(bool unregisterNatives) {
         g_jvmti->SetEventCallbacks(&callbacks, sizeof(callbacks));
         g_sharedClassFileHookInstalled = false;
     }
+    if (unregisterNatives) DisposeClassQueryJvmti();
     DebugLog("Injected Java callbacks disabled nativesUnregistered=%d", unregisterNatives ? 1 : 0);
 }
 
@@ -19850,6 +20003,12 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
                     EnsurePublicWinsRenderedNameHook(g_env);
                 }
             }
+            else if (g_guiTimerNametagEnabled && inTntTagGame && IsRemappedClient()) {
+                // Same hooks the nametag timer uses. Installing them in the
+                // lobby avoids a hitch when the first round starts.
+                EnsurePublicWinsRenderedNameHook(g_env);
+                EnsurePublicWinsTabNameHook(g_env);
+            }
             if (g_guiPublicWinsEnabled && inHypixelTntTagGame &&
                 (g_lastPublicWinsPrefetchMs == 0 || nowMs - g_lastPublicWinsPrefetchMs >= 1000)) {
                 QueuePublicWinsForWorldPlayers();
@@ -20032,7 +20191,13 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
                     g_lastDefaultScoreboardTimerUpdateMs = 0;
                     g_lastDefaultScoreboardBetweenRounds = g_betweenRoundsTimerActive;
                 }
-                if (g_lastDefaultScoreboardTimerUpdateMs == 0 || (nowMs - g_lastDefaultScoreboardTimerUpdateMs) >= 100) {
+                // Also right after the server changed the line, so its own text
+                // does not show in between.
+                static std::string s_lastServerTimerLine;
+                const bool serverLineChanged = timer != s_lastServerTimerLine;
+                s_lastServerTimerLine = timer;
+                if (g_lastDefaultScoreboardTimerUpdateMs == 0 || serverLineChanged ||
+                    (nowMs - g_lastDefaultScoreboardTimerUpdateMs) >= 100) {
                     ApplyDefaultScoreboardTimerEdit(
                         true,
                         GetDecimalSeconds(),
