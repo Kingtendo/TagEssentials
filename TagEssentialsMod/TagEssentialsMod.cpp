@@ -712,7 +712,7 @@ bool EnsureNameTagHook(JNIEnv* env);
 void RestoreNameTagHook(JNIEnv* env);
 void SetPublicWinsEnabled(bool enabled);
 void StartPublicWinsWorker();
-bool StopPublicWinsWorker(DWORD timeoutMs = 5000);
+bool StopPublicWinsWorker(DWORD timeoutMs);
 bool EnsurePublicWinsTabNameHook(JNIEnv* env);
 bool EnsurePublicWinsScoreboardFormatHook(JNIEnv* env);
 bool EnsurePublicWinsRenderedNameHook(JNIEnv* env);
@@ -793,8 +793,9 @@ void DebugLog(const char* fmt, ...) {
         buffer[total] = '\0';
 
         DWORD written = 0;
+        // No FlushFileBuffers: Windows keeps written data even if the game
+        // crashes, and waiting for the disk here stalls the render thread.
         WriteFile(file, buffer, (DWORD)total, &written, nullptr);
-        FlushFileBuffers(file);
         CloseHandle(file);
     }
 
@@ -992,6 +993,8 @@ std::string JoinPathA(const std::string& dir, const std::string& file) {
     return dir + "\\" + file;
 }
 
+std::wstring Utf8ToWide(const std::string& value);
+
 bool FileExistsA(const std::string& path) {
     DWORD attrs = GetFileAttributesA(path.c_str());
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
@@ -1003,11 +1006,33 @@ std::string DirectoryFromPathA(const std::string& path) {
     return path.substr(0, slash);
 }
 
+// Converts a path for the ...A file functions. A path with characters outside
+// the system code page (a Windows user name, for example) falls back to its
+// short 8.3 form. Returns "" if neither can be expressed.
+std::string WidePathToAnsi(const std::wstring& path) {
+    auto convert = [](const std::wstring& value) -> std::string {
+        // UTF-8 as the system code page expresses everything and does not
+        // accept the "default character used" output.
+        const bool utf8CodePage = GetACP() == CP_UTF8;
+        BOOL usedDefault = FALSE;
+        char buffer[MAX_PATH] = {};
+        int length = WideCharToMultiByte(CP_ACP, utf8CodePage ? 0 : WC_NO_BEST_FIT_CHARS,
+            value.c_str(), -1, buffer, MAX_PATH, nullptr, utf8CodePage ? nullptr : &usedDefault);
+        return length > 1 && !usedDefault ? std::string(buffer) : std::string();
+    };
+
+    std::string result = convert(path);
+    if (!result.empty()) return result;
+    wchar_t shortPath[MAX_PATH] = {};
+    DWORD length = GetShortPathNameW(path.c_str(), shortPath, MAX_PATH);
+    return length > 0 && length < MAX_PATH ? convert(shortPath) : std::string();
+}
+
 std::string GetModuleDirectoryA(HMODULE module) {
-    char path[MAX_PATH] = {};
-    DWORD length = GetModuleFileNameA(module, path, MAX_PATH);
+    wchar_t path[MAX_PATH] = {};
+    DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
     if (length == 0 || length >= MAX_PATH) return "";
-    return DirectoryFromPathA(path);
+    return DirectoryFromPathA(WidePathToAnsi(path));
 }
 
 void AddRuntimeCandidateDir(std::vector<std::string>& dirs, const std::string& dir) {
@@ -1022,9 +1047,11 @@ bool ReadMutedVoiceRuntimeDir(const std::string& moduleDir, std::string& runtime
     std::ifstream f(JoinPathA(moduleDir, kMutedVoiceRuntimeDirFile), std::ios::binary);
     if (!f.is_open()) return false;
 
+    // The launcher writes this path as UTF-8.
     std::string line;
     std::getline(f, line);
-    runtimeDir = TrimAscii(line);
+    runtimeDir = WidePathToAnsi(Utf8ToWide(TrimAscii(line)));
+    if (runtimeDir.empty()) DebugLog("Runtime folder path cannot be used by this mod version");
     return !runtimeDir.empty();
 }
 
@@ -1602,9 +1629,14 @@ bool PopPublicWinsRequest(PublicWinsLookupRequest& request) {
 
 DWORD WINAPI PublicWinsWorkerThread(LPVOID) {
     InterlockedExchange(&g_publicWinsWorkerRunning, 1);
+    // Saving copies the whole cache while the render thread waits for it, so it
+    // happens once per batch of lookups instead of once per player.
+    bool cacheDirty = false;
     while (g_publicWinsStopEvent && WaitForSingleObject(g_publicWinsStopEvent, 0) == WAIT_TIMEOUT) {
         PublicWinsLookupRequest lookup;
         if (!PopPublicWinsRequest(lookup)) {
+            if (cacheDirty) SavePublicWinsCache();
+            cacheDirty = false;
             if (g_publicWinsQueueEvent) WaitForSingleObject(g_publicWinsQueueEvent, 1000);
             continue;
         }
@@ -1627,7 +1659,6 @@ DWORD WINAPI PublicWinsWorkerThread(LPVOID) {
             fetchedEpochMs, retryDelayMs, statusCode, lastError);
 
         ULONGLONG nowTickMs = GetTickCount64();
-        bool persist = false;
         {
             std::lock_guard<std::mutex> lock(g_publicWinsMutex);
             PublicWinsCacheEntry& entry = g_publicWinsCache[lookup.uuid];
@@ -1641,14 +1672,13 @@ DWORD WINAPI PublicWinsWorkerThread(LPVOID) {
                 entry.fetchedEpochMs = fetchedEpochMs != 0 ? fetchedEpochMs : GetUnixEpochMilliseconds();
                 entry.nextFetchTickMs = nowTickMs + retryDelayMs;
                 IndexPublicWinsEntryLocked(lookup.uuid, entry);
-                persist = true;
+                cacheDirty = true;
             }
             else {
                 entry.nextFetchTickMs = nowTickMs + retryDelayMs;
             }
         }
         if (result == PUBLIC_WINS_FETCH_FORBIDDEN) InterlockedExchange(&g_publicWinsForbidden, 1);
-        if (persist) SavePublicWinsCache();
         if ((result == PUBLIC_WINS_FETCH_AVAILABLE || result == PUBLIC_WINS_FETCH_UNAVAILABLE) &&
             InterlockedIncrement(&g_publicWinsFetchLogCount) <= 5) {
             DebugLog("Public wins fetch result player=%s available=%d nicked=%d wins=%llu status=%lu",
@@ -1664,8 +1694,18 @@ DWORD WINAPI PublicWinsWorkerThread(LPVOID) {
                 result == PUBLIC_WINS_FETCH_FORBIDDEN ? " forbidden" : "");
         }
     }
+    if (cacheDirty) SavePublicWinsCache();
     InterlockedExchange(&g_publicWinsWorkerRunning, 0);
     return 0;
+}
+
+// Drops waiting lookups but keeps the worker, which then idles. Stopping it
+// would block the GUI until a running request ends.
+void PausePublicWinsWorker() {
+    std::lock_guard<std::mutex> lock(g_publicWinsMutex);
+    g_publicWinsQueue.clear();
+    g_publicWinsQueuedUuids.clear();
+    for (auto& item : g_publicWinsCache) item.second.fetching = false;
 }
 
 void StartPublicWinsWorker() {
@@ -1752,7 +1792,7 @@ void SetPublicWinsEnabled(bool enabled) {
         StartPublicWinsWorker();
     }
     else {
-        StopPublicWinsWorker();
+        PausePublicWinsWorker();
     }
 }
 
@@ -2040,11 +2080,30 @@ void NotifyMutedVoicePartyOwner() {
     QueueMutedVoiceControlCommand(command);
 }
 
+// Used when Muted Voice starts. An empty field in the panel must not wipe an
+// owner that was typed into the config file.
+void SyncMutedVoicePartyOwnerConfig() {
+    std::string partyOwner;
+    {
+        std::lock_guard<std::mutex> lock(g_settingsMutex);
+        partyOwner = g_guiMutedVoicePartyOwner;
+    }
+    std::string workingDir;
+    std::string scriptPath;
+    if (partyOwner.empty() && ResolveMutedVoiceRuntime(workingDir, scriptPath) &&
+        FileExistsA(JoinPathA(workingDir, "mutedVoiceBot.config.json"))) return;
+    WriteMutedVoicePartyOwnerConfig(partyOwner);
+}
+
 void SetMutedVoicePartyOwnerFromGui(const std::string& value) {
     std::string normalized = NormalizeMutedVoicePartyOwner(value);
     if (g_guiMutedVoicePartyOwner == normalized) return;
 
-    g_guiMutedVoicePartyOwner = normalized;
+    {
+        // The mod's main thread reads it when it saves the settings.
+        std::lock_guard<std::mutex> lock(g_settingsMutex);
+        g_guiMutedVoicePartyOwner = normalized;
+    }
     SaveToolSettings();
     WriteMutedVoicePartyOwnerConfig(g_guiMutedVoicePartyOwner);
     NotifyMutedVoicePartyOwner();
@@ -2373,10 +2432,10 @@ bool LaunchMutedVoiceProcess(
     return true;
 }
 
-void CloseMutedVoiceProcessHandle(HANDLE processHandle, DWORD processId) {
+void CloseMutedVoiceProcessHandle(HANDLE processHandle, DWORD processId, DWORD exitWaitMs) {
     if (!processHandle) return;
 
-    DWORD waitResult = WaitForSingleObject(processHandle, 4000);
+    DWORD waitResult = WaitForSingleObject(processHandle, exitWaitMs);
     if (waitResult == WAIT_TIMEOUT) {
         DebugLog("Muted Voice process pid=%lu did not exit after shutdown; terminating", processId);
         TerminateProcess(processHandle, 0);
@@ -2400,6 +2459,7 @@ DWORD WINAPI MutedVoiceWorkerThread(LPVOID) {
 
     bool stoppedByRequest = false;
     bool keepErrorStatus = false;
+    bool controlConnected = false;
     HANDLE processHandle = nullptr;
     DWORD processId = 0;
     SOCKET sock = INVALID_SOCKET;
@@ -2422,6 +2482,8 @@ DWORD WINAPI MutedVoiceWorkerThread(LPVOID) {
 
     sock = ConnectMutedVoiceControl(500, stopEvent);
     if (sock == INVALID_SOCKET) {
+        // Turned off again while looking for a running bot.
+        if (WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) goto cleanup;
         if (!LaunchMutedVoiceProcess(nodePath, scriptPath, workingDir, processHandle, processId)) {
             SetMutedVoiceStatus(MUTED_VOICE_STATUS_ERROR, "failed to launch Node.js");
             keepErrorStatus = true;
@@ -2443,6 +2505,7 @@ DWORD WINAPI MutedVoiceWorkerThread(LPVOID) {
         goto cleanup;
     }
 
+    controlConnected = true;
     SendMutedVoiceLine(sock, "{\"cmd\":\"start\"}");
     SendMutedVoiceLine(sock, "{\"cmd\":\"status\"}");
 
@@ -2511,7 +2574,8 @@ DWORD WINAPI MutedVoiceWorkerThread(LPVOID) {
             if (selected > 0 && FD_ISSET(sock, &readSet)) {
                 int received = recv(sock, recvBuffer, (int)sizeof(recvBuffer), 0);
                 if (received <= 0) {
-                    SetMutedVoiceStatus(MUTED_VOICE_STATUS_OFFLINE, "bot disconnected");
+                    SetMutedVoiceStatus(MUTED_VOICE_STATUS_ERROR, "bot disconnected");
+                    keepErrorStatus = true;
                     break;
                 }
 
@@ -2543,7 +2607,8 @@ cleanup:
     }
 
     if (processHandle) {
-        CloseMutedVoiceProcessHandle(processHandle, processId);
+        // It only knows about the shutdown if it was ever connected.
+        CloseMutedVoiceProcessHandle(processHandle, processId, controlConnected ? 4000 : 0);
         std::lock_guard<std::mutex> lock(g_mutedVoiceMutex);
         if (g_mutedVoiceProcessHandle == processHandle) {
             g_mutedVoiceProcessHandle = nullptr;
@@ -2660,9 +2725,14 @@ bool StopMutedVoiceWorker(DWORD timeoutMs = 7000) {
 }
 
 void SetMutedVoiceModuleEnabled(bool enabled) {
+    if (enabled) {
+        // The worker cannot start until the sign-out is done.
+        std::lock_guard<std::mutex> lock(g_mutedVoiceMutex);
+        if (g_mutedVoiceSignOutInProgress) return;
+    }
     g_guiExtrasMutedVoice = enabled;
     if (enabled) {
-        WriteMutedVoicePartyOwnerConfig(g_guiMutedVoicePartyOwner);
+        SyncMutedVoicePartyOwnerConfig();
         StartMutedVoiceWorker();
     }
     else StopMutedVoiceWorker();
@@ -2688,6 +2758,10 @@ bool QueueMutedVoiceChatMessage(const std::string& message) {
 
     {
         std::lock_guard<std::mutex> lock(g_mutedVoiceMutex);
+        // Without a bot nobody would read the queue, so let the message go to
+        // the normal chat instead of losing it.
+        if (g_mutedVoiceStatus == MUTED_VOICE_STATUS_OFFLINE ||
+            g_mutedVoiceStatus == MUTED_VOICE_STATUS_ERROR) return false;
         if (g_mutedVoiceChatQueue.size() >= 64) {
             DebugLog("Muted Voice chat queue full; dropping message length=%u", (unsigned int)message.size());
             return false;
@@ -2939,6 +3013,15 @@ int NormalizeKeybind(int value) {
     return (value >= 0 && value <= 255) ? value : 0;
 }
 
+// GetAsyncKeyState also sees keys typed into other programs. The press is
+// always read, so it cannot count later, but only acts in the game or the panel.
+bool ConsumeGameHotkeyPress(int key) {
+    if ((GetAsyncKeyState(key) & 1) == 0) return false;
+    DWORD foregroundPid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &foregroundPid);
+    return foregroundPid == GetCurrentProcessId();
+}
+
 bool IsKeybindDown(int keybind) {
     return keybind != 0 && (GetAsyncKeyState(keybind) & 0x8000) != 0;
 }
@@ -2991,15 +3074,24 @@ void SaveToolSettings() {
 
 void LoadToolSettings() {
     std::lock_guard<std::mutex> lock(g_settingsMutex);
-    std::ifstream f(kToolSettingsPath);
-    if (!f.is_open()) return;
+    std::ifstream file(kToolSettingsPath);
+    if (!file.is_open()) return;
 
-    std::string key;
     bool guiThemeLoaded = false;
     int soundSettingsVersion = 1;
-    while (f >> key) {
+    // Each line is parsed on its own, so one damaged value keeps its default
+    // and does not take the settings after it with it.
+    std::string line;
+    while (std::getline(file, line)) {
+        std::istringstream f(line);
+        std::string key;
+        if (!(f >> key)) continue;
+        auto readInto = [&f](auto& target) {
+            auto value = target;
+            if (f >> value) target = value;
+        };
         if (key == "sound_settings_version") {
-            f >> soundSettingsVersion;
+            readInto(soundSettingsVersion);
         }
         else if (key == "snaplook_enabled") {
             int value = 0;
@@ -3044,7 +3136,7 @@ void LoadToolSettings() {
             if (f >> value) g_guiTimerShowBetweenRounds = value != 0;
         }
         else if (key == "timer_decimal_places") {
-            f >> g_guiTimerDecimalPlaces;
+            readInto(g_guiTimerDecimalPlaces);
         }
         else if (key == "timer_number_colour" || key == "timer_number_color") {
             int number = -1;
@@ -3077,16 +3169,16 @@ void LoadToolSettings() {
             if (f >> value) g_guiSpeedSlownessEnabled = value != 0;
         }
         else if (key == "speed3_sound") {
-            f >> g_speed3Sound;
+            readInto(g_speed3Sound);
         }
         else if (key == "speed3_volume") {
-            f >> g_speed3Volume;
+            readInto(g_speed3Volume);
         }
         else if (key == "slowness_sound") {
-            f >> g_slownessSound;
+            readInto(g_slownessSound);
         }
         else if (key == "slowness_volume") {
-            f >> g_slownessVolume;
+            readInto(g_slownessVolume);
         }
         else if (key == "public_helpers_wins_enabled") {
             int value = 0;
@@ -3132,14 +3224,10 @@ void LoadToolSettings() {
             if (f >> value) g_guiMutedVoicePartyOwner = (value == "-") ? "" : NormalizeMutedVoicePartyOwner(value);
         }
         else if (key == "snaplook_keybind") {
-            f >> g_snaplookKeybind;
+            readInto(g_snaplookKeybind);
         }
         else if (key == "snaplook_camera_mode") {
-            f >> g_snaplookCameraMode;
-        }
-        else {
-            std::string ignored;
-            std::getline(f, ignored);
+            readInto(g_snaplookCameraMode);
         }
     }
 
@@ -17486,10 +17574,21 @@ void SetEditedSoundValue(int soundId) {
     if (g_guiSoundPickerField == GUI_SOUND_FIELD_SLOWNESS) g_slownessSound = normalized;
 }
 
-void CancelGuiInteractions() {
-    g_guiBindCapture = GUI_BIND_NONE;
+// Ends a slider drag and saves its value. The state is cleared first because
+// ReleaseCapture sends WM_CAPTURECHANGED, which ends up here again.
+void FinishGuiSliderDrag() {
+    const GuiSliderTarget target = g_guiSliderTarget;
+    const bool dirty = g_guiSliderDirty;
     g_guiSliderTarget = GUI_SLIDER_NONE;
     g_guiSliderDirty = false;
+    if (target == GUI_SLIDER_NONE || !dirty) return;
+    if (target == GUI_SLIDER_TIMER_SCALE) g_config.Save(kTimerOverlayConfigPath);
+    else SaveToolSettings();
+}
+
+void CancelGuiInteractions() {
+    g_guiBindCapture = GUI_BIND_NONE;
+    FinishGuiSliderDrag();
     g_guiNumberColourSelectionDragging = false;
     g_guiMutedVoicePartyOwnerEditing = false;
     if (GetCapture()) ReleaseCapture();
@@ -17654,15 +17753,25 @@ std::string FormatNumberColourSelectionLabel() {
     return buf;
 }
 
+// Touchpads send many small deltas; collect them until they make a full step.
+int ConsumeWheelSteps(int wheelDelta) {
+    static int s_remainder = 0;
+    if ((wheelDelta > 0) != (s_remainder > 0)) s_remainder = 0;
+    s_remainder += wheelDelta;
+    const int steps = s_remainder / WHEEL_DELTA;
+    s_remainder -= steps * WHEEL_DELTA;
+    return steps;
+}
+
 void ScrollSoundPicker(int wheelDelta) {
-    int steps = wheelDelta / WHEEL_DELTA;
+    int steps = ConsumeWheelSteps(wheelDelta);
     if (steps == 0) return;
     g_guiSoundPickerScroll -= steps * (kGuiSoundPickerRowHeight + kGuiSoundPickerRowGap);
     ClampSoundPickerScroll();
 }
 
 void ScrollMainPage(int wheelDelta) {
-    int steps = wheelDelta / WHEEL_DELTA;
+    int steps = ConsumeWheelSteps(wheelDelta);
     if (steps == 0) return;
     g_guiMainScroll -= steps * 64;
 
@@ -18405,14 +18514,28 @@ void DrawMainPageScrollbar(HDC hdc, const RECT& clientRect) {
     FillRoundedRect(hdc, thumb, kGuiAccentSoft, palette.scrollThumbBorder, 6);
 }
 
+// True while the panel is minimised or completely behind the active window.
+bool IsGuiWindowCovered(HWND hwnd) {
+    if (IsIconic(hwnd)) return true;
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground || foreground == hwnd) return false;
+    // A layered window can be see-through.
+    if ((GetWindowLongPtrA(foreground, GWL_EXSTYLE) & WS_EX_LAYERED) != 0) return false;
+
+    RECT panel = {};
+    RECT front = {};
+    RECT overlap = {};
+    return GetWindowRect(hwnd, &panel) && GetWindowRect(foreground, &front) &&
+        IntersectRect(&overlap, &panel, &front) && EqualRect(&overlap, &panel);
+}
+
 LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_ERASEBKGND:
         return 1;
 
     case WM_CAPTURECHANGED:
-        g_guiSliderTarget = GUI_SLIDER_NONE;
-        g_guiSliderDirty = false;
+        FinishGuiSliderDrag();
         g_guiNumberColourSelectionDragging = false;
         return 0;
 
@@ -18421,8 +18544,9 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             bool repaint = UpdateGuiAnimations();
             ULONGLONG nowMs = GetTickCount64();
             if (IsAnimatedGuiTheme()) {
-                if (g_guiLastCosmicRepaintMs == 0 ||
-                    nowMs - g_guiLastCosmicRepaintMs >= kGuiCosmicFrameIntervalMs) {
+                // Nobody sees the animation behind the game, so do not draw it.
+                if (!IsGuiWindowCovered(hwnd) && (g_guiLastCosmicRepaintMs == 0 ||
+                    nowMs - g_guiLastCosmicRepaintMs >= kGuiCosmicFrameIntervalMs)) {
                     g_guiLastCosmicRepaintMs = nowMs;
                     repaint = true;
                 }
@@ -19125,6 +19249,8 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        // Like on the other cards, a click here ends a pending key binding.
+        if (PointInVisibleCardRect(g_timerCard, g_timerCard, x, y)) g_guiBindCapture = GUI_BIND_NONE;
         if (PointInVisibleCardRect(g_timerCard, g_timerNametagToggleRect, x, y)) {
             g_guiTimerNametagEnabled = !g_guiTimerNametagEnabled;
             SaveToolSettings();
@@ -19271,6 +19397,9 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_MOUSEMOVE: {
+        // Signed: while a slider is held the mouse can be left of the window.
+        const int mouseX = (short)LOWORD(lParam);
+        const int mouseY = (short)HIWORD(lParam);
         if (IsLunarNamedClient() && g_guiCurrentPage == GUI_PAGE_MAIN) {
             TRACKMOUSEEVENT tracking = { sizeof(tracking), TME_LEAVE, hwnd, 0 };
             TrackMouseEvent(&tracking);
@@ -19279,7 +19408,7 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (g_guiNumberColourSelectionDragging) {
             RECT rc; GetClientRect(hwnd, &rc);
             LayoutGuiControls(rc.right, rc.bottom);
-            int number = GetNumberColourAtPoint(LOWORD(lParam), HIWORD(lParam));
+            int number = GetNumberColourAtPoint(mouseX, mouseY);
             if (number >= kTimerNumberMin && number != g_guiNumberColourSelectionEnd) {
                 SetGuiNumberColourSelectionRange(g_guiNumberColourSelectionAnchor, number);
                 RequestGuiRepaint();
@@ -19292,24 +19421,24 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         LayoutGuiControls(rc.right, rc.bottom);
 
         if (g_guiSliderTarget == GUI_SLIDER_TIMER_SCALE) {
-            SetTimerScaleFromMouseX(LOWORD(lParam));
+            SetTimerScaleFromMouseX(mouseX);
             RequestGuiRepaint();
             return 0;
         }
         if (g_guiSliderTarget == GUI_SLIDER_TIMER_COLOUR_RED ||
             g_guiSliderTarget == GUI_SLIDER_TIMER_COLOUR_GREEN ||
             g_guiSliderTarget == GUI_SLIDER_TIMER_COLOUR_BLUE) {
-            SetTimerColourChannelFromMouseX(g_guiSliderTarget, LOWORD(lParam));
+            SetTimerColourChannelFromMouseX(g_guiSliderTarget, mouseX);
             RequestGuiRepaint();
             return 0;
         }
         if (g_guiSliderTarget == GUI_SLIDER_SPEED3_VOLUME) {
-            SetSpeed3VolumeFromMouseX(LOWORD(lParam));
+            SetSpeed3VolumeFromMouseX(mouseX);
             RequestGuiRepaint();
             return 0;
         }
         if (g_guiSliderTarget == GUI_SLIDER_SLOWNESS_VOLUME) {
-            SetSlownessVolumeFromMouseX(LOWORD(lParam));
+            SetSlownessVolumeFromMouseX(mouseX);
             RequestGuiRepaint();
             return 0;
         }
@@ -19333,7 +19462,6 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         ScrollMainPage(GET_WHEEL_DELTA_WPARAM(wParam));
         RequestGuiRepaint();
         return 0;
-        break;
 
     case WM_LBUTTONUP:
         if (g_guiNumberColourSelectionDragging) {
@@ -19343,17 +19471,8 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         if (g_guiSliderTarget != GUI_SLIDER_NONE) {
-            GuiSliderTarget releasedTarget = g_guiSliderTarget;
-            g_guiSliderTarget = GUI_SLIDER_NONE;
+            FinishGuiSliderDrag();
             ReleaseCapture();
-            if (g_guiSliderDirty) {
-                if (releasedTarget == GUI_SLIDER_TIMER_SCALE) g_config.Save(kTimerOverlayConfigPath);
-                if (releasedTarget == GUI_SLIDER_TIMER_COLOUR_RED ||
-                    releasedTarget == GUI_SLIDER_TIMER_COLOUR_GREEN ||
-                    releasedTarget == GUI_SLIDER_TIMER_COLOUR_BLUE) SaveToolSettings();
-                if (releasedTarget == GUI_SLIDER_SPEED3_VOLUME || releasedTarget == GUI_SLIDER_SLOWNESS_VOLUME) SaveToolSettings();
-                g_guiSliderDirty = false;
-            }
             RequestGuiRepaint();
             return 0;
         }
@@ -19536,7 +19655,13 @@ DWORD WINAPI GuiThread(LPVOID) {
     DWORD exStyle = WS_EX_APPWINDOW;
     DWORD style = WS_POPUP | WS_VISIBLE;
     const int windowW = 620;
-    const int windowH = 900;
+    int windowH = 900;
+    RECT workArea = {};
+    if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &workArea, 0) &&
+        workArea.bottom - workArea.top >= 400) {
+        // The panel scrolls, so on a small screen it can simply be shorter.
+        windowH = (std::min)(windowH, (int)(workArea.bottom - workArea.top));
+    }
 
     g_guiHwnd = CreateWindowExA(exStyle, "TagEssentialsGuiWnd", "TagEssentials",
         style, CW_USEDEFAULT, CW_USEDEFAULT,
@@ -19544,8 +19669,10 @@ DWORD WINAPI GuiThread(LPVOID) {
         NULL, NULL, wc.hInstance, NULL);
 
     if (!g_guiHwnd) {
+        DebugLog("GUI window creation failed error=%lu", GetLastError());
         ReleaseCosmicImageAssets();
         if (shouldUninitializeCom) CoUninitialize();
+        UnregisterClassA(wc.lpszClassName, wc.hInstance);
         return 0;
     }
 
@@ -19575,6 +19702,8 @@ DWORD WINAPI GuiThread(LPVOID) {
 
     ReleaseCosmicImageAssets();
     if (shouldUninitializeCom) CoUninitialize();
+    // Windows keeps the class after the DLL is gone, pointing at freed code.
+    UnregisterClassA(wc.lpszClassName, wc.hInstance);
     return 0;
 }
 
@@ -19887,20 +20016,24 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
     DebugLog("GUI thread handle=%p id=%lu", g_guiThreadHandle, g_guiThreadId);
 
     if (g_guiExtrasMutedVoice) {
-        WriteMutedVoicePartyOwnerConfig(g_guiMutedVoicePartyOwner);
+        SyncMutedVoicePartyOwnerConfig();
         StartMutedVoiceWorker();
     }
 
     int hookCheckCounter = 0;
 
+    // Forget presses from before the mod was loaded.
+    GetAsyncKeyState(VK_END);
+    GetAsyncKeyState(VK_INSERT);
+
     while (!IsModuleUnloadRequested()) {
-        if (GetAsyncKeyState(VK_END) & 1) {
+        if (ConsumeGameHotkeyPress(VK_END)) {
             RequestModuleUnload("end_key");
             break;
         }
         TryRecoverRuntimeJNI();
 
-        if (GetAsyncKeyState(VK_INSERT) & 1) {
+        if (ConsumeGameHotkeyPress(VK_INSERT)) {
             g_guiTimerEnabled = !g_guiTimerEnabled;
             SaveToolSettings();
             RequestGuiRepaint();
@@ -19912,7 +20045,7 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
             g_snaplookActive = false;
         }
 
-        // Snaplook: hold Left Alt for front-facing camera
+        // Snaplook: the camera changes while its key is held
         if (IsPerspectiveModuleEnabled() && g_slInited && !g_slFailed) {
             bool snaplookHeld = IsKeybindDown(g_snaplookKeybind);
             if (snaplookHeld && !g_snaplookActive) {
