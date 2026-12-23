@@ -58,7 +58,7 @@ https://YOUR_PUBLIC_IP
 THE_SAME_PUBLIC_HELPERS_TOKEN
 ```
 
-The release script includes this file beside the EXE. The token prevents casual
+The release script embeds this file in the EXE. The token prevents casual
 unauthorized traffic, but it is distributed with the client and must not be
 treated as a secret. Per IP, global client, and upstream Hypixel limits remain
 the actual abuse controls.
