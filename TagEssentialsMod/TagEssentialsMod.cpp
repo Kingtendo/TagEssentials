@@ -1880,12 +1880,14 @@ bool EnsureMutedVoiceWinsock() {
     return true;
 }
 
-SOCKET ConnectMutedVoiceControl(DWORD timeoutMs, HANDLE stopEvent) {
+// Gives up early if processHandle, the bot that should answer, has exited.
+SOCKET ConnectMutedVoiceControl(DWORD timeoutMs, HANDLE stopEvent, HANDLE processHandle = nullptr) {
     if (!EnsureMutedVoiceWinsock()) return INVALID_SOCKET;
 
     ULONGLONG deadline = GetTickCount64() + timeoutMs;
     do {
         if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return INVALID_SOCKET;
+        if (processHandle && WaitForSingleObject(processHandle, 0) == WAIT_OBJECT_0) return INVALID_SOCKET;
 
         SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (sock == INVALID_SOCKET) return INVALID_SOCKET;
@@ -2463,7 +2465,7 @@ DWORD WINAPI MutedVoiceWorkerThread(LPVOID) {
             goto cleanup;
         }
 
-        sock = ConnectMutedVoiceControl(10000, stopEvent);
+        sock = ConnectMutedVoiceControl(10000, stopEvent, processHandle);
     }
 
     if (sock == INVALID_SOCKET) {
