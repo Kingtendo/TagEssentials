@@ -79,7 +79,6 @@ struct OverlayConfig {
 
 OverlayConfig g_config;
 int g_explosionSeconds = -1;
-char g_explosionColorCode = 'a';
 std::mutex g_settingsMutex;
 SRWLOCK g_debugLogLock = SRWLOCK_INIT;
 char g_debugLogPath[MAX_PATH] = {};
@@ -139,9 +138,6 @@ constexpr float kAlertVolumeMin = 0.00f;
 constexpr float kAlertVolumeMax = 2.00f;
 constexpr ULONGLONG kChatAlertPollIntervalMs = 75;
 constexpr int kChatAlertSnapshotLimit = 12;
-constexpr ULONGLONG kSpeedTransitionDiagnosticPollIntervalMs = 10;
-constexpr ULONGLONG kSpeedTransitionDiagnosticSampleIntervalMs = 50;
-constexpr ULONGLONG kSpeedTransitionDiagnosticCaptureMs = 1200;
 constexpr unsigned short kMutedVoiceControlPort = 49623;
 constexpr const char* kMutedVoiceScriptName = "mutedVoiceBot.js";
 constexpr const char* kMutedVoiceRuntimeDirFile = "muted_voice_runtime_dir.txt";
@@ -570,7 +566,6 @@ struct TeamSuffixState {
     std::string baseSuffix;
     std::string appliedPrefix;
     std::string appliedSuffix;
-    std::string appliedTimerPrefix;
     std::string appliedTimerSuffix;
 };
 
@@ -585,19 +580,6 @@ struct ScoreboardTimerLineState {
 
 std::unordered_map<std::string, ScoreboardTimerLineState> g_scoreboardTimerLineCache;
 
-struct PublicWinsTeamFormatState {
-    std::string playerName;
-    std::string playerUuid;
-    std::string sourceTeamName;
-    std::string localTeamName;
-    bool sourceHadTeam = false;
-    std::string basePrefix;
-    std::string baseSuffix;
-    std::string appliedPrefix;
-    std::string appliedSuffix;
-};
-
-std::unordered_map<std::string, PublicWinsTeamFormatState> g_publicWinsTeamFormatCache;
 ULONGLONG g_lastPublicWinsTeamUpdateMs = 0;
 
 struct PublicWinsCachedPlayerNameState {
@@ -719,7 +701,6 @@ bool EnsurePublicWinsRenderedNameHook(JNIEnv* env);
 void RestorePublicWinsTabNameHook(JNIEnv* env);
 bool CaptureRuntimeClassBytes(JNIEnv* env, jclass targetClass, std::vector<unsigned char>& outBytes, const char* label);
 void QueuePublicWinsForWorldPlayers();
-void ApplyPublicWinsToPlayerTeams(bool enablePublicWins);
 void ApplyPublicWinsToPlayerNameCaches(bool enablePublicWins);
 void ApplyPublicWinsToTabNameCaches(bool enablePublicWins);
 std::string GetVanillaTabDisplayName(
@@ -856,14 +837,10 @@ std::string g_mutedVoiceAuthUrl;
 std::string g_mutedVoiceAuthMessage;
 HANDLE g_mutedVoiceThreadHandle = nullptr;
 HANDLE g_mutedVoiceStopEvent = nullptr;
-HANDLE g_mutedVoiceQueueEvent = nullptr;
-HANDLE g_mutedVoiceProcessHandle = nullptr;
-DWORD g_mutedVoiceProcessId = 0;
 std::deque<std::string> g_mutedVoiceChatQueue;
 std::deque<std::string> g_mutedVoiceControlQueue;
 std::mutex g_mutedVoiceLocalChatMutex;
 std::deque<std::string> g_mutedVoiceLocalChatJsonQueue;
-volatile LONG g_mutedVoiceWorkerRunning = 0;
 bool g_mutedVoiceSignOutInProgress = false;
 
 const char* MutedVoiceStatusName(MutedVoiceBotStatus status) {
@@ -1292,7 +1269,6 @@ volatile LONG g_publicWinsScoreFormatDispatchCount = 0;
 volatile LONG g_publicWinsRenderedNameDispatchCount = 0;
 volatile LONG g_lunarNametagTimerDispatchCount = 0;
 volatile LONG g_lunarAdventureNametagDispatchCount = 0;
-volatile LONG g_publicWinsDecorationCount = 0;
 volatile LONG g_publicWinsFetchLogCount = 0;
 std::string g_publicWinsServerUrl;
 std::string g_publicWinsClientToken;
@@ -2446,15 +2422,12 @@ void CloseMutedVoiceProcessHandle(HANDLE processHandle, DWORD processId, DWORD e
 }
 
 DWORD WINAPI MutedVoiceWorkerThread(LPVOID) {
-    InterlockedExchange(&g_mutedVoiceWorkerRunning, 1);
     SetMutedVoiceStatus(MUTED_VOICE_STATUS_CONNECTING);
 
     HANDLE stopEvent = nullptr;
-    HANDLE queueEvent = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_mutedVoiceMutex);
         stopEvent = g_mutedVoiceStopEvent;
-        queueEvent = g_mutedVoiceQueueEvent;
     }
 
     bool stoppedByRequest = false;
@@ -2488,12 +2461,6 @@ DWORD WINAPI MutedVoiceWorkerThread(LPVOID) {
             SetMutedVoiceStatus(MUTED_VOICE_STATUS_ERROR, "failed to launch Node.js");
             keepErrorStatus = true;
             goto cleanup;
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(g_mutedVoiceMutex);
-            g_mutedVoiceProcessHandle = processHandle;
-            g_mutedVoiceProcessId = processId;
         }
 
         sock = ConnectMutedVoiceControl(10000, stopEvent);
@@ -2588,8 +2555,6 @@ DWORD WINAPI MutedVoiceWorkerThread(LPVOID) {
                     if (!line.empty()) HandleMutedVoiceControlLine(line);
                 }
             }
-
-            if (queueEvent) ResetEvent(queueEvent);
         }
     }
 
@@ -2609,11 +2574,6 @@ cleanup:
     if (processHandle) {
         // It only knows about the shutdown if it was ever connected.
         CloseMutedVoiceProcessHandle(processHandle, processId, controlConnected ? 4000 : 0);
-        std::lock_guard<std::mutex> lock(g_mutedVoiceMutex);
-        if (g_mutedVoiceProcessHandle == processHandle) {
-            g_mutedVoiceProcessHandle = nullptr;
-            g_mutedVoiceProcessId = 0;
-        }
     }
 
     {
@@ -2622,7 +2582,6 @@ cleanup:
         g_mutedVoiceChatQueue.clear();
     }
 
-    InterlockedExchange(&g_mutedVoiceWorkerRunning, 0);
     if (stoppedByRequest || !keepErrorStatus) SetMutedVoiceStatus(MUTED_VOICE_STATUS_OFFLINE);
     return 0;
 }
@@ -2645,19 +2604,10 @@ void StartMutedVoiceWorker() {
             CloseHandle(g_mutedVoiceStopEvent);
             g_mutedVoiceStopEvent = nullptr;
         }
-        if (g_mutedVoiceQueueEvent) {
-            CloseHandle(g_mutedVoiceQueueEvent);
-            g_mutedVoiceQueueEvent = nullptr;
-        }
     }
 
     g_mutedVoiceStopEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-    g_mutedVoiceQueueEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-    if (!g_mutedVoiceStopEvent || !g_mutedVoiceQueueEvent) {
-        if (g_mutedVoiceStopEvent) CloseHandle(g_mutedVoiceStopEvent);
-        if (g_mutedVoiceQueueEvent) CloseHandle(g_mutedVoiceQueueEvent);
-        g_mutedVoiceStopEvent = nullptr;
-        g_mutedVoiceQueueEvent = nullptr;
+    if (!g_mutedVoiceStopEvent) {
         startError = "failed to create control events";
     }
 
@@ -2666,9 +2616,7 @@ void StartMutedVoiceWorker() {
         g_mutedVoiceThreadHandle = CreateThread(nullptr, 0, MutedVoiceWorkerThread, nullptr, 0, &threadId);
         if (!g_mutedVoiceThreadHandle) {
             if (g_mutedVoiceStopEvent) CloseHandle(g_mutedVoiceStopEvent);
-            if (g_mutedVoiceQueueEvent) CloseHandle(g_mutedVoiceQueueEvent);
             g_mutedVoiceStopEvent = nullptr;
-            g_mutedVoiceQueueEvent = nullptr;
             startError = "failed to create worker thread";
         }
     }
@@ -2712,10 +2660,6 @@ bool StopMutedVoiceWorker(DWORD timeoutMs = 7000) {
             CloseHandle(g_mutedVoiceStopEvent);
             g_mutedVoiceStopEvent = nullptr;
         }
-        if (g_mutedVoiceQueueEvent) {
-            CloseHandle(g_mutedVoiceQueueEvent);
-            g_mutedVoiceQueueEvent = nullptr;
-        }
         g_mutedVoiceControlQueue.clear();
         g_mutedVoiceChatQueue.clear();
     }
@@ -2747,7 +2691,6 @@ bool QueueMutedVoiceControlCommand(const std::string& command) {
             g_mutedVoiceControlQueue.pop_front();
         }
         g_mutedVoiceControlQueue.push_back(command);
-        if (g_mutedVoiceQueueEvent) SetEvent(g_mutedVoiceQueueEvent);
     }
 
     return true;
@@ -2767,7 +2710,6 @@ bool QueueMutedVoiceChatMessage(const std::string& message) {
             return false;
         }
         g_mutedVoiceChatQueue.push_back(message);
-        if (g_mutedVoiceQueueEvent) SetEvent(g_mutedVoiceQueueEvent);
     }
 
     DebugLog("Muted Voice queued chat message length=%u", (unsigned int)message.size());
@@ -3296,7 +3238,6 @@ void SyncTimerToServerValue(
     double serverSeconds,
     int wholeSeconds,
     bool hasDecimals,
-    char colorCode,
     bool forceResync) {
     bool resync = forceResync || !g_timerActive || hasDecimals != g_timerSourceHasDecimals;
     const bool freshValue = serverSeconds != g_lastServerTimerValue;
@@ -3314,7 +3255,6 @@ void SyncTimerToServerValue(
     if (!resync) return;
 
     g_timerStartSeconds = hasDecimals ? serverSeconds : (double)wholeSeconds;
-    g_explosionColorCode = colorCode;
     QueryPerformanceCounter(&g_explosionSetAt);
 }
 
@@ -3539,40 +3479,25 @@ constexpr ULONGLONG kJniInitRetryMs = 1000;
 
 struct ScoreboardJNIContext {
     jclass mcClass = nullptr;
-    jclass objectiveClass = nullptr;
-    jclass scoreClass = nullptr;
-    jclass hashMapClass = nullptr;
-    jclass arrayListClass = nullptr;
     jfieldID fWorldField = nullptr;
     jfieldID fSbField = nullptr;
     jfieldID fPlayerList = nullptr;
     jfieldID fObjectivesByName = nullptr;
-    jfieldID fObjectivesByCriteria = nullptr;
     jfieldID fScoresByEntity = nullptr;
     jfieldID fMapE = nullptr;
     jfieldID fDisplayObjectives = nullptr;
     jfieldID fObjectiveName = nullptr;
-    jfieldID fObjectiveCriteria = nullptr;
     jfieldID fObjectiveDisplayName = nullptr;
-    jfieldID fScoreObjective = nullptr;
     jfieldID fScoreEntityName = nullptr;
     jfieldID fTeamName = nullptr;
     jfieldID fTeamMembers = nullptr;
-    jfieldID fTeamDisplayName = nullptr;
     jfieldID fTeamE = nullptr;
     jfieldID fTeamF = nullptr;
-    jfieldID fTeamFriendlyFire = nullptr;
     jfieldID fTeamSeeFriendlyInvisibles = nullptr;
-    jfieldID fTeamNameTagVisibility = nullptr;
-    jfieldID fTeamDeathMessageVisibility = nullptr;
-    jfieldID fTeamColor = nullptr;
     jmethodID mGetMC = nullptr;
     jmethodID mMinecraftGetNetHandler = nullptr;
     jmethodID mNetHandlerGetPlayerInfoCollection = nullptr;
     jmethodID mNetworkInfoGetProfile = nullptr;
-    jmethodID mScoreboardRemoveObjective = nullptr;
-    jmethodID mScoreboardOnObjectiveAdded = nullptr;
-    jmethodID mScoreboardOnScoreUpdated = nullptr;
     jmethodID mScoreboardSetObjectiveInDisplaySlot = nullptr;
     jmethodID mScoreboardGetTeam = nullptr;
     jmethodID mScoreboardCreateTeam = nullptr;
@@ -3581,13 +3506,8 @@ struct ScoreboardJNIContext {
     jmethodID mScoreboardRemovePlayerFromTeams = nullptr;
     jmethodID mScoreboardRemoveTeam = nullptr;
     jmethodID mMapGet = nullptr;
-    jmethodID mMapPut = nullptr;
     jmethodID mMapValues = nullptr;
     jmethodID mToArray = nullptr;
-    jmethodID mCollectionContains = nullptr;
-    jmethodID mListAdd = nullptr;
-    jmethodID mHashMapCtor = nullptr;
-    jmethodID mArrayListCtor = nullptr;
     jmethodID mPlayerGetProfile = nullptr;
     jmethodID mGameProfileGetName = nullptr;
     jmethodID mGameProfileGetId = nullptr;
@@ -3595,7 +3515,6 @@ struct ScoreboardJNIContext {
     jmethodID mEntityIsInvisible = nullptr;
     jobject hiddenSidebarScoreboard = nullptr;
     jobject hiddenSidebarObjectives[kScoreboardDisplaySlotCount] = {};
-    std::vector<jobject> hiddenSidebarScores[kScoreboardDisplaySlotCount];
     ULONGLONG lastAttemptMs = 0;
     bool inited = false;
     bool failed = false;
@@ -3968,17 +3887,6 @@ jfieldID GetFieldIDCompat(JNIEnv* env, jclass targetClass, const char* name, con
         [&](const std::string& owner) { return FindLunarFieldMapping(owner, name); },
         [&](const char* memberName, const char* memberDescriptor) {
             return env->GetFieldID(targetClass, memberName, memberDescriptor);
-        });
-}
-
-jfieldID GetStaticFieldIDCompat(JNIEnv* env, jclass targetClass, const char* name, const char* descriptor) {
-    if (!env || !targetClass || !name || !descriptor) return nullptr;
-    if (!IsRemappedClient()) return env->GetStaticFieldID(targetClass, name, descriptor);
-    return GetMemberIDCompat<FieldNameMapping>(
-        env, targetClass, name, descriptor,
-        [&](const std::string& owner) { return FindLunarFieldMapping(owner, name); },
-        [&](const char* memberName, const char* memberDescriptor) {
-            return env->GetStaticFieldID(targetClass, memberName, memberDescriptor);
         });
 }
 
@@ -4377,49 +4285,20 @@ jclass FindClassLoose(JNIEnv* env, const char* name) {
     return localClass;
 }
 
-std::string ExtractSeconds(const std::string& line, char& colorCode) {
-    char lastColor = 'a';
-    for (size_t i = 0; i < line.size(); i++) {
-        if (line[i] == '\xC2' && i + 2 < line.size() && line[i + 1] == '\xA7') {
-            lastColor = line[i + 2]; i += 2; continue;
-        }
-        if (line[i] == '\xA7' && i + 1 < line.size()) {
-            lastColor = line[i + 1]; i++; continue;
-        }
-
-        if (line[i] >= '0' && line[i] <= '9') {
-            std::string num;
-            colorCode = lastColor;
-            do {
-                num.push_back(line[i]);
-                ++i;
-            } while (i < line.size() && line[i] >= '0' && line[i] <= '9');
-            return num;
-        }
-    }
-
-    return "";
-}
-
 constexpr double kMaxTimerSeconds = 99999.0;
 
 // Reads the countdown from a scoreboard timer line, keeping any decimal part.
 // Prime Tag can show "12.34s"; reading only the whole "12" left the overlay up
 // to a second ahead of the server.
-bool ExtractTimerSeconds(const std::string& line, double& seconds, bool& hasDecimals, char& colorCode) {
+bool ExtractTimerSeconds(const std::string& line, double& seconds, bool& hasDecimals) {
     seconds = -1.0;
     hasDecimals = false;
-    char lastColor = 'a';
     for (size_t i = 0; i < line.size(); i++) {
-        if (line[i] == '\xC2' && i + 2 < line.size() && line[i + 1] == '\xA7') {
-            lastColor = line[i + 2]; i += 2; continue;
-        }
-        if (line[i] == '\xA7' && i + 1 < line.size()) {
-            lastColor = line[i + 1]; i++; continue;
-        }
+        // Skip colour codes, whose second character can be a digit.
+        if (line[i] == '\xC2' && i + 2 < line.size() && line[i + 1] == '\xA7') { i += 2; continue; }
+        if (line[i] == '\xA7' && i + 1 < line.size()) { i++; continue; }
         if (line[i] < '0' || line[i] > '9') continue;
 
-        colorCode = lastColor;
         double value = 0.0;
         while (i < line.size() && line[i] >= '0' && line[i] <= '9') {
             value = value * 10.0 + (line[i] - '0');
@@ -4623,7 +4502,6 @@ void FlushMutedVoiceLocalChatQueue(JNIEnv* env) {
 }
 
 JNIEnv* GetJNIEnvForCurrentThread();
-extern volatile LONG64 g_mutedVoiceLastLocalChatAttemptMs;
 
 struct MutedVoiceChatJNIContext {
     jclass mcClass = nullptr;
@@ -4825,7 +4703,6 @@ bool CaptureMutedVoiceChatOnEnter(WPARAM wParam, LPARAM lParam) {
 
     bool queued = QueueMutedVoiceChatMessage(message);
     if (!queued) return false;
-    InterlockedExchange64(&g_mutedVoiceLastLocalChatAttemptMs, (LONG64)GetTickCount64());
 
     CloseMutedVoiceChatScreen(env);
     return true;
@@ -4850,10 +4727,6 @@ void ClearHiddenSidebarSlotState(JNIEnv* env, jsize slot) {
         env->DeleteGlobalRef(g_scoreboardJNI.hiddenSidebarObjectives[slot]);
         g_scoreboardJNI.hiddenSidebarObjectives[slot] = nullptr;
     }
-    for (jobject hiddenScore : g_scoreboardJNI.hiddenSidebarScores[slot]) {
-        if (hiddenScore) env->DeleteGlobalRef(hiddenScore);
-    }
-    g_scoreboardJNI.hiddenSidebarScores[slot].clear();
 }
 
 void ClearHiddenSidebarObjectiveState(JNIEnv* env) {
@@ -4889,181 +4762,9 @@ bool StoreHiddenSidebarObjectiveForSlot(jobject scoreboard, jsize slot, jobject 
     return true;
 }
 
-bool ResolveScoreboardDisplayObjectivesField(jobject scoreboard) {
-    if (!g_env || !scoreboard) return false;
-    if (g_scoreboardJNI.fDisplayObjectives) return true;
-
-    jclass scoreboardClass = g_env->GetObjectClass(scoreboard);
-    jclass classClass = FindClassLoose(g_env, "java/lang/Class");
-    jclass fieldClass = FindClassLoose(g_env, "java/lang/reflect/Field");
-    jclass modifierClass = FindClassLoose(g_env, "java/lang/reflect/Modifier");
-    if (!scoreboardClass || !classClass || !fieldClass || !modifierClass || g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        if (modifierClass) g_env->DeleteLocalRef(modifierClass);
-        if (fieldClass) g_env->DeleteLocalRef(fieldClass);
-        if (classClass) g_env->DeleteLocalRef(classClass);
-        if (scoreboardClass) g_env->DeleteLocalRef(scoreboardClass);
-        return false;
-    }
-
-    jmethodID mClassGetDeclaredFields = GetMethodIDCompat(g_env, classClass, "getDeclaredFields", "()[Ljava/lang/reflect/Field;");
-    jmethodID mClassIsArray = GetMethodIDCompat(g_env, classClass, "isArray", "()Z");
-    jmethodID mClassGetComponentType = GetMethodIDCompat(g_env, classClass, "getComponentType", "()Ljava/lang/Class;");
-    jmethodID mClassIsPrimitive = GetMethodIDCompat(g_env, classClass, "isPrimitive", "()Z");
-    jmethodID mFieldGetType = GetMethodIDCompat(g_env, fieldClass, "getType", "()Ljava/lang/Class;");
-    jmethodID mFieldGetModifiers = GetMethodIDCompat(g_env, fieldClass, "getModifiers", "()I");
-    jmethodID mFieldSetAccessible = GetMethodIDCompat(g_env, fieldClass, "setAccessible", "(Z)V");
-    jmethodID mFieldGet = GetMethodIDCompat(g_env, fieldClass, "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
-    jmethodID mModifierIsStatic = GetStaticMethodIDCompat(g_env, modifierClass, "isStatic", "(I)Z");
-    bool methodsReady =
-        mClassGetDeclaredFields && mClassIsArray && mClassGetComponentType && mClassIsPrimitive &&
-        mFieldGetType && mFieldGetModifiers && mFieldSetAccessible && mFieldGet && mModifierIsStatic;
-    if (!methodsReady || g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        g_env->DeleteLocalRef(modifierClass);
-        g_env->DeleteLocalRef(fieldClass);
-        g_env->DeleteLocalRef(classClass);
-        g_env->DeleteLocalRef(scoreboardClass);
-        return false;
-    }
-
-    jobjectArray fields = (jobjectArray)g_env->CallObjectMethod(scoreboardClass, mClassGetDeclaredFields);
-    if (!fields || g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        if (fields) g_env->DeleteLocalRef(fields);
-        g_env->DeleteLocalRef(modifierClass);
-        g_env->DeleteLocalRef(fieldClass);
-        g_env->DeleteLocalRef(classClass);
-        g_env->DeleteLocalRef(scoreboardClass);
-        return false;
-    }
-
-    jsize fieldCount = g_env->GetArrayLength(fields);
-    for (jsize i = 0; i < fieldCount; ++i) {
-        jobject field = g_env->GetObjectArrayElement(fields, i);
-        if (!field) continue;
-
-        jint modifiers = g_env->CallIntMethod(field, mFieldGetModifiers);
-        if (g_env->ExceptionCheck()) {
-            g_env->ExceptionClear();
-            g_env->DeleteLocalRef(field);
-            continue;
-        }
-
-        jboolean isStatic = g_env->CallStaticBooleanMethod(modifierClass, mModifierIsStatic, modifiers);
-        if (g_env->ExceptionCheck()) {
-            g_env->ExceptionClear();
-            g_env->DeleteLocalRef(field);
-            continue;
-        }
-        if (isStatic == JNI_TRUE) {
-            g_env->DeleteLocalRef(field);
-            continue;
-        }
-
-        g_env->CallVoidMethod(field, mFieldSetAccessible, JNI_TRUE);
-        if (g_env->ExceptionCheck()) {
-            g_env->ExceptionClear();
-            g_env->DeleteLocalRef(field);
-            continue;
-        }
-
-        jobject fieldType = g_env->CallObjectMethod(field, mFieldGetType);
-        if (!fieldType || g_env->ExceptionCheck()) {
-            g_env->ExceptionClear();
-            if (fieldType) g_env->DeleteLocalRef(fieldType);
-            g_env->DeleteLocalRef(field);
-            continue;
-        }
-
-        jboolean isArray = g_env->CallBooleanMethod(fieldType, mClassIsArray);
-        if (g_env->ExceptionCheck()) {
-            g_env->ExceptionClear();
-            g_env->DeleteLocalRef(fieldType);
-            g_env->DeleteLocalRef(field);
-            continue;
-        }
-        if (isArray != JNI_TRUE) {
-            g_env->DeleteLocalRef(fieldType);
-            g_env->DeleteLocalRef(field);
-            continue;
-        }
-
-        jobject componentType = g_env->CallObjectMethod(fieldType, mClassGetComponentType);
-        if (!componentType || g_env->ExceptionCheck()) {
-            g_env->ExceptionClear();
-            if (componentType) g_env->DeleteLocalRef(componentType);
-            g_env->DeleteLocalRef(fieldType);
-            g_env->DeleteLocalRef(field);
-            continue;
-        }
-
-        jboolean isPrimitive = g_env->CallBooleanMethod(componentType, mClassIsPrimitive);
-        if (g_env->ExceptionCheck()) {
-            g_env->ExceptionClear();
-            g_env->DeleteLocalRef(componentType);
-            g_env->DeleteLocalRef(fieldType);
-            g_env->DeleteLocalRef(field);
-            continue;
-        }
-        if (isPrimitive == JNI_TRUE) {
-            g_env->DeleteLocalRef(componentType);
-            g_env->DeleteLocalRef(fieldType);
-            g_env->DeleteLocalRef(field);
-            continue;
-        }
-
-        jobject arrayValue = g_env->CallObjectMethod(field, mFieldGet, scoreboard);
-        if (!arrayValue || g_env->ExceptionCheck()) {
-            g_env->ExceptionClear();
-            if (arrayValue) g_env->DeleteLocalRef(arrayValue);
-            g_env->DeleteLocalRef(componentType);
-            g_env->DeleteLocalRef(fieldType);
-            g_env->DeleteLocalRef(field);
-            continue;
-        }
-
-        jobjectArray objectiveArray = (jobjectArray)arrayValue;
-        jsize arrayLength = g_env->GetArrayLength(objectiveArray);
-        if (g_env->ExceptionCheck()) {
-            g_env->ExceptionClear();
-            g_env->DeleteLocalRef(arrayValue);
-            g_env->DeleteLocalRef(componentType);
-            g_env->DeleteLocalRef(fieldType);
-            g_env->DeleteLocalRef(field);
-            continue;
-        }
-
-        if (arrayLength >= kScoreboardDisplaySlotCount) {
-            if (!g_scoreboardJNI.objectiveClass) {
-                g_scoreboardJNI.objectiveClass = (jclass)g_env->NewGlobalRef(componentType);
-                if (!g_scoreboardJNI.objectiveClass && g_env->ExceptionCheck()) g_env->ExceptionClear();
-            }
-            g_scoreboardJNI.fDisplayObjectives = g_env->FromReflectedField(field);
-            g_env->DeleteLocalRef(arrayValue);
-            g_env->DeleteLocalRef(componentType);
-            g_env->DeleteLocalRef(fieldType);
-            g_env->DeleteLocalRef(field);
-            break;
-        }
-
-        g_env->DeleteLocalRef(arrayValue);
-        g_env->DeleteLocalRef(componentType);
-        g_env->DeleteLocalRef(fieldType);
-        g_env->DeleteLocalRef(field);
-    }
-
-    g_env->DeleteLocalRef(fields);
-    g_env->DeleteLocalRef(modifierClass);
-    g_env->DeleteLocalRef(fieldClass);
-    g_env->DeleteLocalRef(classClass);
-    g_env->DeleteLocalRef(scoreboardClass);
-    return g_scoreboardJNI.fDisplayObjectives != nullptr;
-}
-
 jobjectArray GetScoreboardDisplayObjectiveArray(jobject scoreboard) {
     if (!g_env || !scoreboard) return nullptr;
-    if (!ResolveScoreboardDisplayObjectivesField(scoreboard)) return nullptr;
+    if (!InitScoreboardJNI()) return nullptr;
 
     jobjectArray displayObjectives = (jobjectArray)g_env->GetObjectField(scoreboard, g_scoreboardJNI.fDisplayObjectives);
     if (!displayObjectives || g_env->ExceptionCheck()) {
@@ -5259,23 +4960,12 @@ bool InitScoreboardJNI() {
     if (!auoClass) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
     g_scoreboardJNI.fObjectivesByName = GetFieldIDCompat(g_env, auoClass, "a", "Ljava/util/Map;");
     if (!g_scoreboardJNI.fObjectivesByName) { g_env->ExceptionClear(); g_env->DeleteLocalRef(auoClass); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.fObjectivesByCriteria = GetFieldIDCompat(g_env, auoClass, "b", "Ljava/util/Map;");
-    if (!g_scoreboardJNI.fObjectivesByCriteria) { g_env->ExceptionClear(); g_env->DeleteLocalRef(auoClass); g_scoreboardJNI.failed = true; return false; }
     g_scoreboardJNI.fScoresByEntity = GetFieldIDCompat(g_env, auoClass, "c", "Ljava/util/Map;");
     if (!g_scoreboardJNI.fScoresByEntity) { g_env->ExceptionClear(); g_env->DeleteLocalRef(auoClass); g_scoreboardJNI.failed = true; return false; }
     g_scoreboardJNI.fDisplayObjectives = GetFieldIDCompat(g_env, auoClass, "d", "[Lauk;");
     if (!g_scoreboardJNI.fDisplayObjectives) { g_env->ExceptionClear(); g_env->DeleteLocalRef(auoClass); g_scoreboardJNI.failed = true; return false; }
     g_scoreboardJNI.fMapE = GetFieldIDCompat(g_env, auoClass, "e", "Ljava/util/Map;");
     if (!g_scoreboardJNI.fMapE) { g_env->ExceptionClear(); g_env->DeleteLocalRef(auoClass); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.mScoreboardRemoveObjective = GetMethodIDCompat(g_env, auoClass, "k", "(Lauk;)V");
-    if (!g_scoreboardJNI.mScoreboardRemoveObjective) {
-        g_env->ExceptionClear();
-        DebugLog("Scoreboard remove-objective method unavailable; using display-slot hide only");
-    }
-    g_scoreboardJNI.mScoreboardOnObjectiveAdded = GetMethodIDCompat(g_env, auoClass, "a", "(Lauk;)V");
-    if (!g_scoreboardJNI.mScoreboardOnObjectiveAdded) { g_env->ExceptionClear(); g_env->DeleteLocalRef(auoClass); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.mScoreboardOnScoreUpdated = GetMethodIDCompat(g_env, auoClass, "a", "(Laum;)V");
-    if (!g_scoreboardJNI.mScoreboardOnScoreUpdated) { g_env->ExceptionClear(); g_env->DeleteLocalRef(auoClass); g_scoreboardJNI.failed = true; return false; }
     g_scoreboardJNI.mScoreboardSetObjectiveInDisplaySlot = GetMethodIDCompat(g_env, auoClass, "a", "(ILauk;)V");
     if (!g_scoreboardJNI.mScoreboardSetObjectiveInDisplaySlot) { g_env->ExceptionClear(); g_env->DeleteLocalRef(auoClass); g_scoreboardJNI.failed = true; return false; }
     g_scoreboardJNI.mScoreboardGetTeam = GetMethodIDCompat(g_env, auoClass, "d", "(Ljava/lang/String;)Laul;");
@@ -5294,12 +4984,8 @@ bool InitScoreboardJNI() {
 
     jclass aukClass = FindClassLoose(g_env, "auk");
     if (!aukClass) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.objectiveClass = (jclass)g_env->NewGlobalRef(aukClass);
-    if (!g_scoreboardJNI.objectiveClass || g_env->ExceptionCheck()) { g_env->ExceptionClear(); g_env->DeleteLocalRef(aukClass); g_scoreboardJNI.failed = true; return false; }
     g_scoreboardJNI.fObjectiveName = GetFieldIDCompat(g_env, aukClass, "b", "Ljava/lang/String;");
     if (!g_scoreboardJNI.fObjectiveName) { g_env->ExceptionClear(); g_env->DeleteLocalRef(aukClass); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.fObjectiveCriteria = GetFieldIDCompat(g_env, aukClass, "c", "Lauu;");
-    if (!g_scoreboardJNI.fObjectiveCriteria) { g_env->ExceptionClear(); g_env->DeleteLocalRef(aukClass); g_scoreboardJNI.failed = true; return false; }
     // 1.8.9 ScoreObjective: d is the render-type enum; e is the visible title.
     g_scoreboardJNI.fObjectiveDisplayName = GetFieldIDCompat(g_env, aukClass, "e", "Ljava/lang/String;");
     if (!g_scoreboardJNI.fObjectiveDisplayName) g_env->ExceptionClear();
@@ -5307,10 +4993,6 @@ bool InitScoreboardJNI() {
 
     jclass aumClass = FindClassLoose(g_env, "aum");
     if (!aumClass) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.scoreClass = (jclass)g_env->NewGlobalRef(aumClass);
-    if (!g_scoreboardJNI.scoreClass || g_env->ExceptionCheck()) { g_env->ExceptionClear(); g_env->DeleteLocalRef(aumClass); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.fScoreObjective = GetFieldIDCompat(g_env, aumClass, "c", "Lauk;");
-    if (!g_scoreboardJNI.fScoreObjective) { g_env->ExceptionClear(); g_env->DeleteLocalRef(aumClass); g_scoreboardJNI.failed = true; return false; }
     g_scoreboardJNI.fScoreEntityName = GetFieldIDCompat(g_env, aumClass, "d", "Ljava/lang/String;");
     g_env->DeleteLocalRef(aumClass);
     if (!g_scoreboardJNI.fScoreEntityName) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
@@ -5321,63 +5003,27 @@ bool InitScoreboardJNI() {
     if (!g_scoreboardJNI.fTeamName) { g_env->ExceptionClear(); g_env->DeleteLocalRef(aulClass); g_scoreboardJNI.failed = true; return false; }
     g_scoreboardJNI.fTeamMembers = GetFieldIDCompat(g_env, aulClass, "c", "Ljava/util/Set;");
     if (!g_scoreboardJNI.fTeamMembers) { g_env->ExceptionClear(); g_env->DeleteLocalRef(aulClass); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.fTeamDisplayName = GetFieldIDCompat(g_env, aulClass, "d", "Ljava/lang/String;");
-    if (!g_scoreboardJNI.fTeamDisplayName) g_env->ExceptionClear();
     g_scoreboardJNI.fTeamE = GetFieldIDCompat(g_env, aulClass, "e", "Ljava/lang/String;");
     if (!g_scoreboardJNI.fTeamE) { g_env->ExceptionClear(); g_env->DeleteLocalRef(aulClass); g_scoreboardJNI.failed = true; return false; }
     g_scoreboardJNI.fTeamF = GetFieldIDCompat(g_env, aulClass, "f", "Ljava/lang/String;");
     if (!g_scoreboardJNI.fTeamF) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.fTeamFriendlyFire = GetFieldIDCompat(g_env, aulClass, "g", "Z");
-    if (!g_scoreboardJNI.fTeamFriendlyFire) g_env->ExceptionClear();
     g_scoreboardJNI.fTeamSeeFriendlyInvisibles = GetFieldIDCompat(g_env, aulClass, "h", "Z");
     if (!g_scoreboardJNI.fTeamSeeFriendlyInvisibles) g_env->ExceptionClear();
-    g_scoreboardJNI.fTeamNameTagVisibility = GetFieldIDCompat(g_env, aulClass, "i", "Lauq$a;");
-    if (!g_scoreboardJNI.fTeamNameTagVisibility) g_env->ExceptionClear();
-    g_scoreboardJNI.fTeamDeathMessageVisibility = GetFieldIDCompat(g_env, aulClass, "j", "Lauq$a;");
-    if (!g_scoreboardJNI.fTeamDeathMessageVisibility) g_env->ExceptionClear();
-    g_scoreboardJNI.fTeamColor = GetFieldIDCompat(g_env, aulClass, "k", "La;");
-    if (!g_scoreboardJNI.fTeamColor) g_env->ExceptionClear();
     g_env->DeleteLocalRef(aulClass);
 
     jclass mapClass = FindClassLoose(g_env, "java/util/Map");
     if (!mapClass) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
     g_scoreboardJNI.mMapGet = GetMethodIDCompat(g_env, mapClass, "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
     if (!g_scoreboardJNI.mMapGet) { g_env->ExceptionClear(); g_env->DeleteLocalRef(mapClass); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.mMapPut = GetMethodIDCompat(g_env, mapClass, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
-    if (!g_scoreboardJNI.mMapPut) { g_env->ExceptionClear(); g_env->DeleteLocalRef(mapClass); g_scoreboardJNI.failed = true; return false; }
     g_scoreboardJNI.mMapValues = GetMethodIDCompat(g_env, mapClass, "values", "()Ljava/util/Collection;");
     g_env->DeleteLocalRef(mapClass);
     if (!g_scoreboardJNI.mMapValues) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
 
     jclass collClass = FindClassLoose(g_env, "java/util/Collection");
     if (!collClass) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.mCollectionContains = GetMethodIDCompat(g_env, collClass, "contains", "(Ljava/lang/Object;)Z");
-    if (!g_scoreboardJNI.mCollectionContains) { g_env->ExceptionClear(); g_env->DeleteLocalRef(collClass); g_scoreboardJNI.failed = true; return false; }
     g_scoreboardJNI.mToArray = GetMethodIDCompat(g_env, collClass, "toArray", "()[Ljava/lang/Object;");
     g_env->DeleteLocalRef(collClass);
     if (!g_scoreboardJNI.mToArray) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
-
-    jclass listClass = FindClassLoose(g_env, "java/util/List");
-    if (!listClass) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.mListAdd = GetMethodIDCompat(g_env, listClass, "add", "(Ljava/lang/Object;)Z");
-    g_env->DeleteLocalRef(listClass);
-    if (!g_scoreboardJNI.mListAdd) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
-
-    jclass hashMapClass = FindClassLoose(g_env, "java/util/HashMap");
-    if (!hashMapClass) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.hashMapClass = (jclass)g_env->NewGlobalRef(hashMapClass);
-    if (!g_scoreboardJNI.hashMapClass || g_env->ExceptionCheck()) { g_env->ExceptionClear(); g_env->DeleteLocalRef(hashMapClass); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.mHashMapCtor = GetMethodIDCompat(g_env, hashMapClass, "<init>", "()V");
-    g_env->DeleteLocalRef(hashMapClass);
-    if (!g_scoreboardJNI.mHashMapCtor) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
-
-    jclass arrayListClass = FindClassLoose(g_env, "java/util/ArrayList");
-    if (!arrayListClass) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.arrayListClass = (jclass)g_env->NewGlobalRef(arrayListClass);
-    if (!g_scoreboardJNI.arrayListClass || g_env->ExceptionCheck()) { g_env->ExceptionClear(); g_env->DeleteLocalRef(arrayListClass); g_scoreboardJNI.failed = true; return false; }
-    g_scoreboardJNI.mArrayListCtor = GetMethodIDCompat(g_env, arrayListClass, "<init>", "()V");
-    g_env->DeleteLocalRef(arrayListClass);
-    if (!g_scoreboardJNI.mArrayListCtor) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
 
     jclass wnClass = FindClassLoose(g_env, "wn");
     if (!wnClass) { g_env->ExceptionClear(); g_scoreboardJNI.failed = true; return false; }
@@ -6333,8 +5979,9 @@ std::vector<std::string> GetSidebarScoreboardLines() {
 }
 
 bool ScoreboardLineHasTimerNumber(const std::string& line) {
-    char ignoredColour = 'a';
-    return !ExtractSeconds(line, ignoredColour).empty();
+    double seconds = -1.0;
+    bool hasDecimals = false;
+    return ExtractTimerSeconds(line, seconds, hasDecimals);
 }
 
 void ApplyDefaultScoreboardTimerEdit(
@@ -6577,12 +6224,10 @@ void ApplyTimerToPlayerTeams(bool enableTimerSuffix) {
                     desiredPrefix = it->second.basePrefix + timerPrefix +
                         RestoreMinecraftFormatStateAtEnd(it->second.basePrefix);
                 }
-                it->second.appliedTimerPrefix = timerPrefix;
                 it->second.appliedTimerSuffix.clear();
             }
             else {
                 desiredSuffix = BuildTimerTeamSuffix(it->second.baseSuffix, timerSuffix);
-                it->second.appliedTimerPrefix.clear();
                 it->second.appliedTimerSuffix = timerSuffix;
             }
             if (currentPrefix != desiredPrefix || currentSuffix != desiredSuffix) {
@@ -6799,32 +6444,6 @@ struct SpeedSlownessJNIContext {
     bool failed = false;
 };
 
-struct SpeedTransitionDiagnosticJNIContext {
-    jclass mcClass = nullptr;
-    jmethodID mGetMC = nullptr;
-    jfieldID fThePlayer = nullptr;
-    jfieldID fGameSettings = nullptr;
-    jfieldID fMovementInput = nullptr;
-    jfieldID fServerSprintState = nullptr;
-    jfieldID fMoveForward = nullptr;
-    jfieldID fKeyForward = nullptr;
-    jfieldID fKeySprint = nullptr;
-    jmethodID mKeyBindingIsDown = nullptr;
-    jclass potionClass = nullptr;
-    jfieldID fMoveSpeedPotion = nullptr;
-    jmethodID mGetActivePotionEffect = nullptr;
-    jmethodID mGetAmplifier = nullptr;
-    jmethodID mGetDuration = nullptr;
-    jmethodID mIsSprinting = nullptr;
-    jfieldID fMotionX = nullptr;
-    jfieldID fMotionZ = nullptr;
-    jclass sharedAttributesClass = nullptr;
-    jfieldID fMovementSpeedAttribute = nullptr;
-    jmethodID mGetEntityAttribute = nullptr;
-    jmethodID mGetAttributeValue = nullptr;
-    bool inited = false;
-};
-
 struct ChatAlertLine {
     int updateCounter = 0;
     int lineId = 0;
@@ -6838,29 +6457,19 @@ bool operator==(const ChatAlertLine& lhs, const ChatAlertLine& rhs) {
 }
 
 SpeedSlownessJNIContext g_speedSlownessJNI;
-SpeedTransitionDiagnosticJNIContext g_speedTransitionDiagnosticJNI;
-int g_speedTransitionDiagnosticLastAmplifier = -2;
-ULONGLONG g_speedTransitionDiagnosticCaptureUntilMs = 0;
-ULONGLONG g_speedTransitionDiagnosticLastPollMs = 0;
-ULONGLONG g_speedTransitionDiagnosticLastSampleMs = 0;
-ULONGLONG g_speedTransitionDiagnosticLastInitAttemptMs = 0;
 std::vector<ChatAlertLine> g_chatAlertSnapshot;
 bool g_chatAlertSnapshotPrimed = false;
 ULONGLONG g_lastChatAlertPollMs = 0;
 ULONGLONG g_lastMutedVoiceMuteReminderFilterMs = 0;
 std::mutex g_chatListAccessMutex;
-jmethodID g_mutedVoiceS02PacketProcessMethod = nullptr;
-jmethodID g_mutedVoiceS02PacketGetComponentMethod = nullptr;
 jmethodID g_mutedVoicePlayClientHandleChatMethod = nullptr;
 jmethodID g_mutedVoicePacketComponentGetUnformattedText = nullptr;
 jmethodID g_mutedVoicePacketComponentGetFormattedText = nullptr;
 jclass g_mutedVoiceS02PacketClass = nullptr;
 jclass g_mutedVoicePacketFilterHelperClass = nullptr;
-jlocation g_mutedVoiceS02PacketBreakpointLocation = 0;
 volatile LONG g_mutedVoicePacketFilterInstalled = 0;
 volatile LONG g_mutedVoicePacketFilterFailed = 0;
 volatile LONG64 g_mutedVoiceLastBlockedMutePacketMs = 0;
-volatile LONG64 g_mutedVoiceLastLocalChatAttemptMs = 0;
 volatile LONG64 g_mutedVoiceLastForwardedSeparatorPacketMs = 0;
 volatile LONG64 g_mutedVoicePendingSeparatorCleanupMs = 0;
 constexpr ULONGLONG kMutedVoiceSeparatorPacketWindowMs = 1000;
@@ -6881,13 +6490,6 @@ void JNICALL SharedClassFileLoadHook(
     const unsigned char* classData,
     jint* newClassDataLen,
     unsigned char** newClassData);
-
-void JNICALL MutedVoiceChatPacketBreakpoint(
-    jvmtiEnv* jvmtiEnv,
-    JNIEnv* env,
-    jthread thread,
-    jmethodID method,
-    jlocation location);
 
 void JNICALL MutedVoicePacketFilterDispatch(JNIEnv* env, jclass klass, jobject component, jobject handler, jobject packet);
 bool InitMutedVoicePacketFilter(JNIEnv* env);
@@ -7042,318 +6644,6 @@ bool InitSpeedSlownessJNI() {
     if (!g_speedSlownessJNI.mEntityPlaySound) { g_env->ExceptionClear(); g_speedSlownessJNI.failed = true; return false; }
 
     return true;
-}
-
-void ReleaseSpeedTransitionDiagnosticJNI() {
-    if (g_env) {
-        if (g_speedTransitionDiagnosticJNI.mcClass) {
-            g_env->DeleteGlobalRef(g_speedTransitionDiagnosticJNI.mcClass);
-        }
-        if (g_speedTransitionDiagnosticJNI.potionClass) {
-            g_env->DeleteGlobalRef(g_speedTransitionDiagnosticJNI.potionClass);
-        }
-        if (g_speedTransitionDiagnosticJNI.sharedAttributesClass) {
-            g_env->DeleteGlobalRef(g_speedTransitionDiagnosticJNI.sharedAttributesClass);
-        }
-    }
-    g_speedTransitionDiagnosticJNI = SpeedTransitionDiagnosticJNIContext{};
-}
-
-bool InitSpeedTransitionDiagnosticJNI() {
-    if (g_speedTransitionDiagnosticJNI.inited) return true;
-    if (!g_env) return false;
-
-    ReleaseSpeedTransitionDiagnosticJNI();
-    auto fail = [](const char* step) {
-        if (g_env && g_env->ExceptionCheck()) g_env->ExceptionClear();
-        DebugLog("SpeedDiag init failed at %s", step);
-        ReleaseSpeedTransitionDiagnosticJNI();
-        return false;
-    };
-
-    jclass localClass = FindClassLoose(g_env, "ave");
-    if (!localClass) return fail("Minecraft class");
-    g_speedTransitionDiagnosticJNI.mcClass = (jclass)g_env->NewGlobalRef(localClass);
-    g_env->DeleteLocalRef(localClass);
-    if (!g_speedTransitionDiagnosticJNI.mcClass) return fail("Minecraft global ref");
-
-    g_speedTransitionDiagnosticJNI.mGetMC =
-        GetStaticMethodIDCompat(g_env, g_speedTransitionDiagnosticJNI.mcClass, "A", "()Lave;");
-    g_speedTransitionDiagnosticJNI.fThePlayer =
-        GetFieldIDCompat(g_env, g_speedTransitionDiagnosticJNI.mcClass, "h", "Lbew;");
-    g_speedTransitionDiagnosticJNI.fGameSettings =
-        GetFieldIDCompat(g_env, g_speedTransitionDiagnosticJNI.mcClass, "t", "Lavh;");
-    if (!g_speedTransitionDiagnosticJNI.mGetMC ||
-        !g_speedTransitionDiagnosticJNI.fThePlayer ||
-        !g_speedTransitionDiagnosticJNI.fGameSettings) {
-        return fail("Minecraft members");
-    }
-
-    localClass = FindClassLoose(g_env, "bew");
-    if (!localClass) return fail("EntityPlayerSP class");
-    g_speedTransitionDiagnosticJNI.fMovementInput =
-        GetFieldIDCompat(g_env, localClass, "b", "Lbeu;");
-    g_speedTransitionDiagnosticJNI.fServerSprintState =
-        GetFieldIDCompat(g_env, localClass, "bQ", "Z");
-    g_env->DeleteLocalRef(localClass);
-    if (!g_speedTransitionDiagnosticJNI.fMovementInput ||
-        !g_speedTransitionDiagnosticJNI.fServerSprintState) {
-        return fail("EntityPlayerSP fields");
-    }
-
-    localClass = FindClassLoose(g_env, "beu");
-    if (!localClass) return fail("MovementInput class");
-    g_speedTransitionDiagnosticJNI.fMoveForward = GetFieldIDCompat(g_env, localClass, "b", "F");
-    g_env->DeleteLocalRef(localClass);
-    if (!g_speedTransitionDiagnosticJNI.fMoveForward) return fail("MovementInput.moveForward");
-
-    localClass = FindClassLoose(g_env, "avh");
-    if (!localClass) return fail("GameSettings class");
-    g_speedTransitionDiagnosticJNI.fKeyForward = GetFieldIDCompat(g_env, localClass, "Y", "Lavb;");
-    g_speedTransitionDiagnosticJNI.fKeySprint = GetFieldIDCompat(g_env, localClass, "ae", "Lavb;");
-    g_env->DeleteLocalRef(localClass);
-    if (!g_speedTransitionDiagnosticJNI.fKeyForward ||
-        !g_speedTransitionDiagnosticJNI.fKeySprint) {
-        return fail("GameSettings key bindings");
-    }
-
-    localClass = FindClassLoose(g_env, "avb");
-    if (!localClass) return fail("KeyBinding class");
-    g_speedTransitionDiagnosticJNI.mKeyBindingIsDown =
-        GetMethodIDCompat(g_env, localClass, "d", "()Z");
-    g_env->DeleteLocalRef(localClass);
-    if (!g_speedTransitionDiagnosticJNI.mKeyBindingIsDown) return fail("KeyBinding.isKeyDown");
-
-    localClass = FindClassLoose(g_env, "pe");
-    if (!localClass) return fail("Potion class");
-    g_speedTransitionDiagnosticJNI.potionClass = (jclass)g_env->NewGlobalRef(localClass);
-    g_env->DeleteLocalRef(localClass);
-    if (!g_speedTransitionDiagnosticJNI.potionClass) return fail("Potion global ref");
-    g_speedTransitionDiagnosticJNI.fMoveSpeedPotion =
-        GetStaticFieldIDCompat(g_env, g_speedTransitionDiagnosticJNI.potionClass, "c", "Lpe;");
-    if (!g_speedTransitionDiagnosticJNI.fMoveSpeedPotion) return fail("Potion.moveSpeed");
-
-    localClass = FindClassLoose(g_env, "pr");
-    if (!localClass) return fail("EntityLivingBase class");
-    g_speedTransitionDiagnosticJNI.mGetActivePotionEffect =
-        GetMethodIDCompat(g_env, localClass, "b", "(Lpe;)Lpf;");
-    g_speedTransitionDiagnosticJNI.mGetEntityAttribute =
-        GetMethodIDCompat(g_env, localClass, "a", "(Lqb;)Lqc;");
-    g_env->DeleteLocalRef(localClass);
-    if (!g_speedTransitionDiagnosticJNI.mGetActivePotionEffect ||
-        !g_speedTransitionDiagnosticJNI.mGetEntityAttribute) {
-        return fail("EntityLivingBase methods");
-    }
-
-    localClass = FindClassLoose(g_env, "pf");
-    if (!localClass) return fail("PotionEffect class");
-    g_speedTransitionDiagnosticJNI.mGetDuration = GetMethodIDCompat(g_env, localClass, "b", "()I");
-    g_speedTransitionDiagnosticJNI.mGetAmplifier = GetMethodIDCompat(g_env, localClass, "c", "()I");
-    g_env->DeleteLocalRef(localClass);
-    if (!g_speedTransitionDiagnosticJNI.mGetDuration ||
-        !g_speedTransitionDiagnosticJNI.mGetAmplifier) {
-        return fail("PotionEffect methods");
-    }
-
-    localClass = FindClassLoose(g_env, "pk");
-    if (!localClass) return fail("Entity class");
-    g_speedTransitionDiagnosticJNI.mIsSprinting = GetMethodIDCompat(g_env, localClass, "aw", "()Z");
-    g_speedTransitionDiagnosticJNI.fMotionX = GetFieldIDCompat(g_env, localClass, "v", "D");
-    g_speedTransitionDiagnosticJNI.fMotionZ = GetFieldIDCompat(g_env, localClass, "x", "D");
-    g_env->DeleteLocalRef(localClass);
-    if (!g_speedTransitionDiagnosticJNI.mIsSprinting ||
-        !g_speedTransitionDiagnosticJNI.fMotionX ||
-        !g_speedTransitionDiagnosticJNI.fMotionZ) {
-        return fail("Entity sprint/motion members");
-    }
-
-    localClass = FindClassLoose(g_env, "vy");
-    if (!localClass) return fail("SharedMonsterAttributes class");
-    g_speedTransitionDiagnosticJNI.sharedAttributesClass = (jclass)g_env->NewGlobalRef(localClass);
-    g_env->DeleteLocalRef(localClass);
-    if (!g_speedTransitionDiagnosticJNI.sharedAttributesClass) {
-        return fail("SharedMonsterAttributes global ref");
-    }
-    g_speedTransitionDiagnosticJNI.fMovementSpeedAttribute =
-        GetStaticFieldIDCompat(g_env, g_speedTransitionDiagnosticJNI.sharedAttributesClass, "d", "Lqb;");
-    if (!g_speedTransitionDiagnosticJNI.fMovementSpeedAttribute) {
-        return fail("SharedMonsterAttributes.movementSpeed");
-    }
-
-    localClass = FindClassLoose(g_env, "qc");
-    if (!localClass) return fail("IAttributeInstance class");
-    g_speedTransitionDiagnosticJNI.mGetAttributeValue = GetMethodIDCompat(g_env, localClass, "e", "()D");
-    g_env->DeleteLocalRef(localClass);
-    if (!g_speedTransitionDiagnosticJNI.mGetAttributeValue) return fail("IAttributeInstance.getAttributeValue");
-
-    if (g_env->ExceptionCheck()) return fail("final exception check");
-    g_speedTransitionDiagnosticJNI.inited = true;
-    DebugLog("SpeedDiag read-only transition trace ready");
-    return true;
-}
-
-void ResetSpeedTransitionDiagnosticCapture() {
-    g_speedTransitionDiagnosticLastAmplifier = -2;
-    g_speedTransitionDiagnosticCaptureUntilMs = 0;
-    g_speedTransitionDiagnosticLastSampleMs = 0;
-}
-
-void PollSpeedTransitionDiagnostic(bool inTntTagGame) {
-    ULONGLONG now = GetTickCount64();
-    if (!inTntTagGame) {
-        ResetSpeedTransitionDiagnosticCapture();
-        return;
-    }
-    if (g_speedTransitionDiagnosticLastPollMs != 0 &&
-        (now - g_speedTransitionDiagnosticLastPollMs) < kSpeedTransitionDiagnosticPollIntervalMs) {
-        return;
-    }
-    g_speedTransitionDiagnosticLastPollMs = now;
-
-    if (!g_speedTransitionDiagnosticJNI.inited) {
-        if (g_speedTransitionDiagnosticLastInitAttemptMs != 0 &&
-            (now - g_speedTransitionDiagnosticLastInitAttemptMs) < 1000) {
-            return;
-        }
-        g_speedTransitionDiagnosticLastInitAttemptMs = now;
-        if (!InitSpeedTransitionDiagnosticJNI()) return;
-    }
-
-    jobject mc = nullptr;
-    jobject player = nullptr;
-    jobject speedPotion = nullptr;
-    jobject speedEffect = nullptr;
-    jobject movementInput = nullptr;
-    jobject gameSettings = nullptr;
-    jobject keyForward = nullptr;
-    jobject keySprint = nullptr;
-    jobject movementSpeedAttribute = nullptr;
-    jobject movementSpeedInstance = nullptr;
-    auto cleanup = [&]() {
-        if (movementSpeedInstance) g_env->DeleteLocalRef(movementSpeedInstance);
-        if (movementSpeedAttribute) g_env->DeleteLocalRef(movementSpeedAttribute);
-        if (keySprint) g_env->DeleteLocalRef(keySprint);
-        if (keyForward) g_env->DeleteLocalRef(keyForward);
-        if (gameSettings) g_env->DeleteLocalRef(gameSettings);
-        if (movementInput) g_env->DeleteLocalRef(movementInput);
-        if (speedEffect) g_env->DeleteLocalRef(speedEffect);
-        if (speedPotion) g_env->DeleteLocalRef(speedPotion);
-        if (player) g_env->DeleteLocalRef(player);
-        if (mc) g_env->DeleteLocalRef(mc);
-    };
-    auto failed = [&]() {
-        if (g_env->ExceptionCheck()) {
-            g_env->ExceptionClear();
-            return true;
-        }
-        return false;
-    };
-
-    mc = g_env->CallStaticObjectMethod(
-        g_speedTransitionDiagnosticJNI.mcClass,
-        g_speedTransitionDiagnosticJNI.mGetMC);
-    if (failed() || !mc) { cleanup(); return; }
-    player = g_env->GetObjectField(mc, g_speedTransitionDiagnosticJNI.fThePlayer);
-    if (failed() || !player) { cleanup(); return; }
-    speedPotion = g_env->GetStaticObjectField(
-        g_speedTransitionDiagnosticJNI.potionClass,
-        g_speedTransitionDiagnosticJNI.fMoveSpeedPotion);
-    if (failed() || !speedPotion) { cleanup(); return; }
-    speedEffect = g_env->CallObjectMethod(
-        player,
-        g_speedTransitionDiagnosticJNI.mGetActivePotionEffect,
-        speedPotion);
-    if (failed()) { cleanup(); return; }
-
-    int amplifier = -1;
-    int duration = -1;
-    if (speedEffect) {
-        amplifier = (int)g_env->CallIntMethod(speedEffect, g_speedTransitionDiagnosticJNI.mGetAmplifier);
-        duration = (int)g_env->CallIntMethod(speedEffect, g_speedTransitionDiagnosticJNI.mGetDuration);
-        if (failed()) { cleanup(); return; }
-    }
-
-    bool transitioned = false;
-    if (g_speedTransitionDiagnosticLastAmplifier == -2) {
-        g_speedTransitionDiagnosticLastAmplifier = amplifier;
-    }
-    else if (amplifier != g_speedTransitionDiagnosticLastAmplifier) {
-        DebugLog(
-            "SpeedDiag transition amp=%d->%d duration=%d captureMs=%llu",
-            g_speedTransitionDiagnosticLastAmplifier,
-            amplifier,
-            duration,
-            (unsigned long long)kSpeedTransitionDiagnosticCaptureMs);
-        g_speedTransitionDiagnosticLastAmplifier = amplifier;
-        g_speedTransitionDiagnosticCaptureUntilMs = now + kSpeedTransitionDiagnosticCaptureMs;
-        g_speedTransitionDiagnosticLastSampleMs = 0;
-        transitioned = true;
-    }
-
-    if (!transitioned && now > g_speedTransitionDiagnosticCaptureUntilMs) {
-        cleanup();
-        return;
-    }
-    if (!transitioned && g_speedTransitionDiagnosticLastSampleMs != 0 &&
-        (now - g_speedTransitionDiagnosticLastSampleMs) < kSpeedTransitionDiagnosticSampleIntervalMs) {
-        cleanup();
-        return;
-    }
-    g_speedTransitionDiagnosticLastSampleMs = now;
-
-    movementInput = g_env->GetObjectField(player, g_speedTransitionDiagnosticJNI.fMovementInput);
-    gameSettings = g_env->GetObjectField(mc, g_speedTransitionDiagnosticJNI.fGameSettings);
-    if (failed() || !movementInput || !gameSettings) { cleanup(); return; }
-    keyForward = g_env->GetObjectField(gameSettings, g_speedTransitionDiagnosticJNI.fKeyForward);
-    keySprint = g_env->GetObjectField(gameSettings, g_speedTransitionDiagnosticJNI.fKeySprint);
-    movementSpeedAttribute = g_env->GetStaticObjectField(
-        g_speedTransitionDiagnosticJNI.sharedAttributesClass,
-        g_speedTransitionDiagnosticJNI.fMovementSpeedAttribute);
-    if (failed() || !keyForward || !keySprint || !movementSpeedAttribute) { cleanup(); return; }
-    movementSpeedInstance = g_env->CallObjectMethod(
-        player,
-        g_speedTransitionDiagnosticJNI.mGetEntityAttribute,
-        movementSpeedAttribute);
-    if (failed() || !movementSpeedInstance) { cleanup(); return; }
-
-    jboolean sprinting = g_env->CallBooleanMethod(player, g_speedTransitionDiagnosticJNI.mIsSprinting);
-    jboolean reportedSprinting = g_env->GetBooleanField(
-        player,
-        g_speedTransitionDiagnosticJNI.fServerSprintState);
-    jfloat moveForward = g_env->GetFloatField(
-        movementInput,
-        g_speedTransitionDiagnosticJNI.fMoveForward);
-    jboolean forwardDown = g_env->CallBooleanMethod(
-        keyForward,
-        g_speedTransitionDiagnosticJNI.mKeyBindingIsDown);
-    jboolean sprintKeyDown = g_env->CallBooleanMethod(
-        keySprint,
-        g_speedTransitionDiagnosticJNI.mKeyBindingIsDown);
-    jdouble motionX = g_env->GetDoubleField(player, g_speedTransitionDiagnosticJNI.fMotionX);
-    jdouble motionZ = g_env->GetDoubleField(player, g_speedTransitionDiagnosticJNI.fMotionZ);
-    jdouble movementAttribute = g_env->CallDoubleMethod(
-        movementSpeedInstance,
-        g_speedTransitionDiagnosticJNI.mGetAttributeValue);
-    if (failed()) { cleanup(); return; }
-
-    double horizontalMotion = std::sqrt((double)(motionX * motionX + motionZ * motionZ));
-    ULONGLONG captureRemaining = now < g_speedTransitionDiagnosticCaptureUntilMs
-        ? g_speedTransitionDiagnosticCaptureUntilMs - now
-        : 0;
-    DebugLog(
-        "SpeedDiag sample amp=%d duration=%d moveAttr=%.6f sprint=%d reportedSprint=%d "
-        "moveForward=%.3f W=%d sprintKey=%d motion=%.6f remainingMs=%llu",
-        amplifier,
-        duration,
-        (double)movementAttribute,
-        sprinting == JNI_TRUE ? 1 : 0,
-        reportedSprinting == JNI_TRUE ? 1 : 0,
-        (double)moveForward,
-        forwardDown == JNI_TRUE ? 1 : 0,
-        sprintKeyDown == JNI_TRUE ? 1 : 0,
-        horizontalMotion,
-        (unsigned long long)captureRemaining);
-    cleanup();
 }
 
 jobject GetMinecraftClientForAlerts() {
@@ -7784,29 +7074,6 @@ bool ShouldBlockMutedVoiceChatComponent(JNIEnv* env, jobject component, bool* ou
     return false;
 }
 
-bool ShouldBlockMutedVoiceChatPacket(JNIEnv* env, jobject packet, bool* outCoreLine, bool* outSeparatorLine) {
-    if (outCoreLine) *outCoreLine = false;
-    if (outSeparatorLine) *outSeparatorLine = false;
-
-    if (!env || !packet || !g_mutedVoiceS02PacketGetComponentMethod) {
-        return false;
-    }
-
-    jobject component = env->CallObjectMethod(packet, g_mutedVoiceS02PacketGetComponentMethod);
-    if (!component || env->ExceptionCheck()) {
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            DebugLog("Muted Voice packet filter failed calling fy.a() component getter (exception cleared)");
-        }
-        if (component) env->DeleteLocalRef(component);
-        return false;
-    }
-
-    bool shouldBlock = ShouldBlockMutedVoiceChatComponent(env, component, outCoreLine, outSeparatorLine);
-    env->DeleteLocalRef(component);
-    return shouldBlock;
-}
-
 void NoteMutedVoiceCorePacketBlocked() {
     ULONGLONG now = GetTickCount64();
     LONG64 lastForwardedSeparatorMs = InterlockedCompareExchange64(&g_mutedVoiceLastForwardedSeparatorPacketMs, 0, 0);
@@ -8104,7 +7371,6 @@ static jfieldID g_slThirdPersonView = nullptr;
 static jfieldID g_slRenderGlobal = nullptr;
 static jfieldID g_slEntityRenderer = nullptr;
 static jmethodID g_slGetRenderViewEntity = nullptr;
-static jmethodID g_slReloadRenderers = nullptr;
 static jmethodID g_slMarkDisplayListEntitiesDirty = nullptr;
 static jmethodID g_slLoadEntityShader = nullptr;
 static bool g_slInited = false;
@@ -8156,8 +7422,6 @@ bool InitSnaplookJNI() {
 
     jclass renderGlobalClass = FindClassLoose(g_env, "bfr");
     if (renderGlobalClass && !g_env->ExceptionCheck()) {
-        g_slReloadRenderers = GetMethodIDCompat(g_env, renderGlobalClass, "a", "()V");
-        if (g_env->ExceptionCheck()) { g_env->ExceptionClear(); g_slReloadRenderers = nullptr; }
         g_slMarkDisplayListEntitiesDirty = GetMethodIDCompat(g_env, renderGlobalClass, "m", "()V");
         if (g_env->ExceptionCheck()) { g_env->ExceptionClear(); g_slMarkDisplayListEntitiesDirty = nullptr; }
         g_env->DeleteLocalRef(renderGlobalClass);
@@ -8207,7 +7471,7 @@ int GetPerspective() {
     return (int)val;
 }
 
-bool RefreshPerspectiveRenderingWithEnv(JNIEnv* env, bool reloadWorldRenderers = false) {
+bool RefreshPerspectiveRenderingWithEnv(JNIEnv* env) {
     if (!env || !g_slMcClass || !g_slGetMC || !g_slGameSettings || !g_slThirdPersonView) return false;
 
     jobject mc = env->CallStaticObjectMethod(g_slMcClass, g_slGetMC);
@@ -8258,11 +7522,10 @@ bool RefreshPerspectiveRenderingWithEnv(JNIEnv* env, bool reloadWorldRenderers =
 
     // F5 only marks entity display lists dirty. Full renderer reloads rebuild chunks
     // and cause visible frame spikes on short snaplook taps.
-    jmethodID renderGlobalRefresh = reloadWorldRenderers ? g_slReloadRenderers : g_slMarkDisplayListEntitiesDirty;
-    if (g_slRenderGlobal && renderGlobalRefresh) {
+    if (g_slRenderGlobal && g_slMarkDisplayListEntitiesDirty) {
         jobject renderGlobal = env->GetObjectField(mc, g_slRenderGlobal);
         if (!env->ExceptionCheck() && renderGlobal) {
-            env->CallVoidMethod(renderGlobal, renderGlobalRefresh);
+            env->CallVoidMethod(renderGlobal, g_slMarkDisplayListEntitiesDirty);
             if (env->ExceptionCheck()) env->ExceptionClear();
             env->DeleteLocalRef(renderGlobal);
         }
@@ -8332,18 +7595,6 @@ bool SetPerspective(int value) {
     InterlockedExchange(&g_perspectiveRefreshPending, syncedPerspective == (LONG)value ? 0 : 1);
     return true;
 }
-
-// Lunar's own perspective modules conflict with this DLL's Snaplook key handling.
-// Keep both of Lunar's camera-hold modules off while the DLL is loaded without
-// changing the user's persisted Lunar configuration.
-
-constexpr const char* kLunarModuleManagerClass =
-    "com/moonsworth/lunar/client/HIOHRIRIOIHOICCCCOHCOOIICIICOH/"
-    "OHOORCOHRORRIHROOCROOIIHHOOHRI/RROCOHOCHIHOIOIOROCORHRHRCIRHI";
-constexpr const char* kLunarModuleBaseClass =
-    "com/moonsworth/lunar/client/RIHHCHHHROOHOOIOIIRIOOCRHHOOOR/"
-    "COOCHIRORIICRCIIRIROHIIRIRICCH";
-constexpr const char* kLunarModuleRegistryField = "RRCRIRHOORRCORHCCOCHIRCHOROORC";
 
 static jclass g_glContextClass = nullptr;
 static jmethodID g_glGetCapabilities = nullptr;
@@ -8443,7 +7694,6 @@ bool SetSharedJvmtiCallbacks(const char* label) {
 
     jvmtiEventCallbacks callbacks = {};
     callbacks.ClassFileLoadHook = &SharedClassFileLoadHook;
-    callbacks.Breakpoint = &MutedVoiceChatPacketBreakpoint;
 
     jvmtiError err = g_jvmti->SetEventCallbacks(&callbacks, sizeof(callbacks));
     if (err != JVMTI_ERROR_NONE) {
@@ -8480,29 +7730,6 @@ bool ResolveMutedVoicePacketFilterMethods(JNIEnv* env) {
         }
     }
 
-    g_mutedVoiceS02PacketProcessMethod = GetMethodIDCompat(env, packetClass, "a", "(Lfj;)V");
-    if (!g_mutedVoiceS02PacketProcessMethod || env->ExceptionCheck()) {
-        bool hadException = env->ExceptionCheck();
-        if (hadException) env->ExceptionClear();
-        DebugLog("Muted Voice packet filter init failed resolving fy.a(Lfj;)V%s",
-            hadException ? " (exception cleared)" : "");
-        env->DeleteLocalRef(packetClass);
-        InterlockedExchange(&g_mutedVoicePacketFilterFailed, 1);
-        return false;
-    }
-    DebugLog("Muted Voice packet filter found fy.a(Lfj;)V packet process method");
-
-    g_mutedVoiceS02PacketGetComponentMethod = GetMethodIDCompat(env, packetClass, "a", "()Leu;");
-    if (!g_mutedVoiceS02PacketGetComponentMethod || env->ExceptionCheck()) {
-        bool hadException = env->ExceptionCheck();
-        if (hadException) env->ExceptionClear();
-        DebugLog("Muted Voice packet filter init failed resolving fy.a()Leu;%s",
-            hadException ? " (exception cleared)" : "");
-        env->DeleteLocalRef(packetClass);
-        InterlockedExchange(&g_mutedVoicePacketFilterFailed, 1);
-        return false;
-    }
-    DebugLog("Muted Voice packet filter found fy.a()Leu; chat component getter");
     env->DeleteLocalRef(packetClass);
 
     jclass handlerClass = FindClassLoose(env, "fj");
@@ -8593,65 +7820,6 @@ bool InitMutedVoicePacketFilter(JNIEnv* env) {
     InterlockedExchange(&g_mutedVoicePacketFilterInstalled, 1);
     DebugLog("Muted Voice packet filter installed by redefining fy.a(Lfj;)V");
     return true;
-}
-
-void JNICALL MutedVoiceChatPacketBreakpoint(
-    jvmtiEnv* jvmtiEnv,
-    JNIEnv* env,
-    jthread thread,
-    jmethodID method,
-    jlocation location) {
-    if (!jvmtiEnv || !env || !thread || method != g_mutedVoiceS02PacketProcessMethod ||
-        location != g_mutedVoiceS02PacketBreakpointLocation) {
-        return;
-    }
-    if (!g_guiExtrasMutedVoice || !g_guiExtrasMutedVoiceHideMuteReminder) return;
-
-    jobject packet = nullptr;
-    jvmtiError err = jvmtiEnv->GetLocalInstance(thread, 0, &packet);
-    if (err != JVMTI_ERROR_NONE || !packet) {
-        if (packet) env->DeleteLocalRef(packet);
-        packet = nullptr;
-        err = jvmtiEnv->GetLocalObject(thread, 0, 0, &packet);
-    }
-    if (err != JVMTI_ERROR_NONE || !packet) {
-        DebugLog("Muted Voice packet filter GetLocalInstance/GetLocalObject failed err=%d", (int)err);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            DebugLog("Muted Voice packet filter cleared exception after local packet lookup");
-        }
-        if (packet) env->DeleteLocalRef(packet);
-        return;
-    }
-
-    bool coreLine = false;
-    bool separatorLine = false;
-    bool shouldBlock = ShouldBlockMutedVoiceChatPacket(env, packet, &coreLine, &separatorLine);
-    env->DeleteLocalRef(packet);
-
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        DebugLog("Muted Voice packet filter cleared exception after packet inspection");
-        return;
-    }
-    if (!shouldBlock) return;
-
-    if (coreLine) {
-        NoteMutedVoiceCorePacketBlocked();
-    }
-
-    err = jvmtiEnv->ForceEarlyReturnVoid(thread);
-    if (err != JVMTI_ERROR_NONE) {
-        DebugLog("Muted Voice packet filter ForceEarlyReturnVoid failed err=%d core=%d separator=%d",
-            (int)err,
-            coreLine ? 1 : 0,
-            separatorLine ? 1 : 0);
-        return;
-    }
-
-    DebugLog("Muted Voice packet filter blocked inbound S02PacketChat core=%d separator=%d",
-        coreLine ? 1 : 0,
-        separatorLine ? 1 : 0);
 }
 
 void ShutdownMutedVoicePacketFilter() {
@@ -8967,7 +8135,7 @@ bool ReadClassConstantPoolUtf8(
             if (!AdvanceClassBytes(bytes, offset, 3)) return false;
             break;
         default:
-            DebugLog("Muted Voice packet filter unsupported classfile constant tag=%u", (unsigned int)tag);
+            DebugLog("Class patch: unsupported classfile constant tag=%u", (unsigned int)tag);
             return false;
         }
     }
@@ -9656,7 +8824,6 @@ jclass g_publicWinsRenderedNameHelperClass = nullptr;
 jclass g_publicWinsRenderedComponentHelperClass = nullptr;
 jclass g_lunarAdventureNameHelperClass = nullptr;
 jclass g_publicWinsTabOverlayClass = nullptr;
-jclass g_publicWinsApiTabRendererClass = nullptr;
 jclass g_publicWinsScorePlayerTeamClass = nullptr;
 jclass g_publicWinsLivingRendererClass = nullptr;
 jclass g_lunarNametagEntityPlayerClass = nullptr;
@@ -9666,8 +8833,6 @@ std::vector<unsigned char> g_nameTagOriginalRenderPlayerBytes;
 std::vector<unsigned char> g_nameTagPatchedRenderPlayerBytes;
 std::vector<unsigned char> g_publicWinsOriginalTabOverlayBytes;
 std::vector<unsigned char> g_publicWinsPatchedTabOverlayBytes;
-std::vector<unsigned char> g_publicWinsOriginalApiTabRendererBytes;
-std::vector<unsigned char> g_publicWinsPatchedApiTabRendererBytes;
 std::vector<unsigned char> g_publicWinsOriginalScorePlayerTeamBytes;
 std::vector<unsigned char> g_publicWinsPatchedScorePlayerTeamBytes;
 std::vector<unsigned char> g_publicWinsOriginalLivingRendererBytes;
@@ -9676,8 +8841,6 @@ bool g_nameTagHookPatched = false;
 bool g_nameTagHookFailed = false;
 bool g_publicWinsTabHookPatched = false;
 bool g_publicWinsTabHookFailed = false;
-bool g_publicWinsApiTabHookPatched = false;
-bool g_publicWinsApiTabHookFailed = false;
 bool g_publicWinsScoreboardFormatHookPatched = false;
 bool g_publicWinsScoreboardFormatHookFailed = false;
 bool g_publicWinsRenderedNameHookPatched = false;
@@ -10004,50 +9167,6 @@ std::string DecorateApiTabTextWithPublicWins(const std::string& formatted, bool&
         formatted, bestName, bestResult, bestWins);
 }
 
-std::string GetScoreboardTeamName(jobject team) {
-    if (!g_env || !team) return "";
-    jstring value = (jstring)g_env->GetObjectField(team, g_scoreboardJNI.fTeamName);
-    if (g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        if (value) g_env->DeleteLocalRef(value);
-        return "";
-    }
-    std::string result = JStringToUtf8(value);
-    if (value) g_env->DeleteLocalRef(value);
-    return result;
-}
-
-std::string GetScoreboardTeamString(jobject team, jfieldID field) {
-    if (!g_env || !team || !field) return "";
-    jstring value = (jstring)g_env->GetObjectField(team, field);
-    if (g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        if (value) g_env->DeleteLocalRef(value);
-        return "";
-    }
-    std::string result = JStringToUtf8(value);
-    if (value) g_env->DeleteLocalRef(value);
-    return result;
-}
-
-jobject GetScoreboardTeamByName(jobject scoreboard, const std::string& teamName) {
-    if (!g_env || !scoreboard || teamName.empty()) return nullptr;
-    jstring name = g_env->NewStringUTF(teamName.c_str());
-    if (!name || g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        if (name) g_env->DeleteLocalRef(name);
-        return nullptr;
-    }
-    jobject team = g_env->CallObjectMethod(scoreboard, g_scoreboardJNI.mScoreboardGetTeam, name);
-    g_env->DeleteLocalRef(name);
-    if (g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        if (team) g_env->DeleteLocalRef(team);
-        return nullptr;
-    }
-    return team;
-}
-
 jobject GetPlayerScoreboardTeam(jobject scoreboard, const std::string& playerName) {
     if (!g_env || !scoreboard || playerName.empty()) return nullptr;
     jstring name = g_env->NewStringUTF(playerName.c_str());
@@ -10064,346 +9183,6 @@ jobject GetPlayerScoreboardTeam(jobject scoreboard, const std::string& playerNam
         return nullptr;
     }
     return team;
-}
-
-jobject FindOrCreateScoreboardTeam(jobject scoreboard, const std::string& teamName) {
-    jobject team = GetScoreboardTeamByName(scoreboard, teamName);
-    if (team || !g_env || !scoreboard || teamName.empty()) return team;
-
-    jstring name = g_env->NewStringUTF(teamName.c_str());
-    if (!name || g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        if (name) g_env->DeleteLocalRef(name);
-        return nullptr;
-    }
-    team = g_env->CallObjectMethod(scoreboard, g_scoreboardJNI.mScoreboardCreateTeam, name);
-    g_env->DeleteLocalRef(name);
-    if (g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        if (team) g_env->DeleteLocalRef(team);
-        return nullptr;
-    }
-    return team;
-}
-
-void CopyScoreboardTeamPresentation(jobject source, jobject destination) {
-    if (!g_env || !source || !destination) return;
-
-    auto copyObject = [&](jfieldID field) {
-        if (!field) return;
-        jobject value = g_env->GetObjectField(source, field);
-        if (g_env->ExceptionCheck()) {
-            g_env->ExceptionClear();
-            if (value) g_env->DeleteLocalRef(value);
-            return;
-        }
-        g_env->SetObjectField(destination, field, value);
-        if (value) g_env->DeleteLocalRef(value);
-        if (g_env->ExceptionCheck()) g_env->ExceptionClear();
-    };
-    auto copyBoolean = [&](jfieldID field) {
-        if (!field) return;
-        jboolean value = g_env->GetBooleanField(source, field);
-        if (g_env->ExceptionCheck()) {
-            g_env->ExceptionClear();
-            return;
-        }
-        g_env->SetBooleanField(destination, field, value);
-        if (g_env->ExceptionCheck()) g_env->ExceptionClear();
-    };
-
-    copyObject(g_scoreboardJNI.fTeamDisplayName);
-    copyBoolean(g_scoreboardJNI.fTeamFriendlyFire);
-    copyBoolean(g_scoreboardJNI.fTeamSeeFriendlyInvisibles);
-    copyObject(g_scoreboardJNI.fTeamNameTagVisibility);
-    copyObject(g_scoreboardJNI.fTeamDeathMessageVisibility);
-    copyObject(g_scoreboardJNI.fTeamColor);
-}
-
-std::string MakePublicWinsLocalTeamName(const std::string& uuidValue) {
-    std::string uuid = NormalizePublicWinsUuid(uuidValue);
-    if (uuid.size() < 13) return "";
-    return "phw" + uuid.substr(0, 13);
-}
-
-std::string GetTeamSuffixWithoutTimer(const std::string& teamName, const std::string& currentSuffix) {
-    auto timerIt = g_teamSuffixCache.find(teamName);
-    if (timerIt != g_teamSuffixCache.end() &&
-        !timerIt->second.appliedTimerSuffix.empty() &&
-        EndsWith(currentSuffix, timerIt->second.appliedTimerSuffix)) {
-        return timerIt->second.baseSuffix;
-    }
-    return currentSuffix;
-}
-
-bool AddPlayerToScoreboardTeam(
-    jobject scoreboard,
-    const std::string& playerName,
-    const std::string& teamName) {
-    if (!g_env || !scoreboard || playerName.empty() || teamName.empty()) return false;
-    jstring player = g_env->NewStringUTF(playerName.c_str());
-    jstring team = g_env->NewStringUTF(teamName.c_str());
-    if (!player || !team || g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        if (player) g_env->DeleteLocalRef(player);
-        if (team) g_env->DeleteLocalRef(team);
-        return false;
-    }
-    jboolean added = g_env->CallBooleanMethod(
-        scoreboard, g_scoreboardJNI.mScoreboardAddPlayerToTeam, player, team);
-    g_env->DeleteLocalRef(player);
-    g_env->DeleteLocalRef(team);
-    if (g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        return false;
-    }
-    return added == JNI_TRUE;
-}
-
-void RemovePlayerFromScoreboardTeams(jobject scoreboard, const std::string& playerName) {
-    if (!g_env || !scoreboard || playerName.empty()) return;
-    jstring player = g_env->NewStringUTF(playerName.c_str());
-    if (!player || g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        if (player) g_env->DeleteLocalRef(player);
-        return;
-    }
-    g_env->CallBooleanMethod(scoreboard, g_scoreboardJNI.mScoreboardRemovePlayerFromTeams, player);
-    g_env->DeleteLocalRef(player);
-    if (g_env->ExceptionCheck()) g_env->ExceptionClear();
-}
-
-void RemoveScoreboardTeamByName(jobject scoreboard, const std::string& teamName) {
-    jobject team = GetScoreboardTeamByName(scoreboard, teamName);
-    if (!team) return;
-    g_env->CallVoidMethod(scoreboard, g_scoreboardJNI.mScoreboardRemoveTeam, team);
-    if (g_env->ExceptionCheck()) g_env->ExceptionClear();
-    g_env->DeleteLocalRef(team);
-}
-
-void ReleasePublicWinsLocalTeam(
-    jobject scoreboard,
-    const PublicWinsTeamFormatState& state,
-    bool restoreSourceTeam) {
-    if (!scoreboard) return;
-
-    bool restored = false;
-    if (restoreSourceTeam && state.sourceHadTeam && !state.sourceTeamName.empty() &&
-        state.sourceTeamName != state.localTeamName) {
-        jobject sourceTeam = GetScoreboardTeamByName(scoreboard, state.sourceTeamName);
-        if (sourceTeam) {
-            g_env->DeleteLocalRef(sourceTeam);
-            restored = AddPlayerToScoreboardTeam(scoreboard, state.playerName, state.sourceTeamName);
-        }
-    }
-    if (!restored) {
-        jobject currentTeam = GetPlayerScoreboardTeam(scoreboard, state.playerName);
-        std::string currentTeamName = GetScoreboardTeamName(currentTeam);
-        if (currentTeam) g_env->DeleteLocalRef(currentTeam);
-        if (currentTeamName == state.localTeamName) {
-            RemovePlayerFromScoreboardTeams(scoreboard, state.playerName);
-        }
-    }
-
-    RemoveScoreboardTeamByName(scoreboard, state.localTeamName);
-    g_teamSuffixCache.erase(state.localTeamName);
-}
-
-void ApplyPublicWinsToPlayerTeams(bool enablePublicWins) {
-    if (!g_env || !InitScoreboardJNI()) {
-        if (!enablePublicWins) g_publicWinsTeamFormatCache.clear();
-        return;
-    }
-
-    jobject world = GetWorldObject();
-    if (!world) {
-        if (!enablePublicWins) g_publicWinsTeamFormatCache.clear();
-        return;
-    }
-    jobject scoreboard = GetScoreboardObjectFromWorld(world);
-    if (!scoreboard) {
-        g_env->DeleteLocalRef(world);
-        if (!enablePublicWins) g_publicWinsTeamFormatCache.clear();
-        return;
-    }
-
-    int changedCount = 0;
-    int labelledCount = 0;
-    if (!enablePublicWins) {
-        for (const auto& item : g_publicWinsTeamFormatCache) {
-            ReleasePublicWinsLocalTeam(scoreboard, item.second, true);
-            ++changedCount;
-        }
-        g_publicWinsTeamFormatCache.clear();
-        g_env->DeleteLocalRef(scoreboard);
-        g_env->DeleteLocalRef(world);
-        if (changedCount > 0) {
-            DebugLog("Public wins local teams restored count=%d", changedCount);
-        }
-        return;
-    }
-
-    jobjectArray playerArray = GetNetworkPlayerInfoArray();
-    if (!playerArray || g_env->ExceptionCheck()) {
-        g_env->ExceptionClear();
-        if (playerArray) g_env->DeleteLocalRef(playerArray);
-        g_env->DeleteLocalRef(scoreboard);
-        g_env->DeleteLocalRef(world);
-        return;
-    }
-
-    std::unordered_set<std::string> seenLocalTeams;
-    jsize playerCount = g_env->GetArrayLength(playerArray);
-    for (jsize i = 0; i < playerCount; ++i) {
-        jobject networkInfo = g_env->GetObjectArrayElement(playerArray, i);
-        if (!networkInfo) continue;
-
-        std::string playerName;
-        std::string playerUuid;
-        bool hasIdentity = GetNetworkPlayerInfoNameAndUuid(networkInfo, playerName, playerUuid);
-        g_env->DeleteLocalRef(networkInfo);
-        if (!hasIdentity || !IsLikelyPlayerUsername(playerName) || !IsUuidLookupId(playerUuid)) continue;
-
-        std::string localTeamName = MakePublicWinsLocalTeamName(playerUuid);
-        if (localTeamName.empty()) continue;
-        seenLocalTeams.insert(localTeamName);
-
-        unsigned long long wins = 0;
-        PublicWinsCachedResult cachedResult = GetPublicWinsCached(
-            playerUuid, playerName, wins);
-        auto stateIt = g_publicWinsTeamFormatCache.find(localTeamName);
-        if (cachedResult == PUBLIC_WINS_CACHED_NONE) {
-            if (stateIt != g_publicWinsTeamFormatCache.end()) {
-                ReleasePublicWinsLocalTeam(scoreboard, stateIt->second, true);
-                g_publicWinsTeamFormatCache.erase(stateIt);
-                ++changedCount;
-            }
-            continue;
-        }
-
-        jobject currentTeam = GetPlayerScoreboardTeam(scoreboard, playerName);
-        std::string currentTeamName = GetScoreboardTeamName(currentTeam);
-        bool ownsCurrentTeam = stateIt != g_publicWinsTeamFormatCache.end() &&
-            currentTeamName == stateIt->second.localTeamName;
-
-        if (!ownsCurrentTeam) {
-            if (stateIt != g_publicWinsTeamFormatCache.end()) {
-                ReleasePublicWinsLocalTeam(scoreboard, stateIt->second, false);
-                g_publicWinsTeamFormatCache.erase(stateIt);
-            }
-
-            PublicWinsTeamFormatState state;
-            state.playerName = playerName;
-            state.playerUuid = NormalizePublicWinsUuid(playerUuid);
-            state.sourceTeamName = currentTeamName;
-            state.localTeamName = localTeamName;
-            state.sourceHadTeam = currentTeam != nullptr && currentTeamName != localTeamName;
-            if (state.sourceHadTeam) {
-                state.basePrefix = GetScoreboardTeamString(currentTeam, g_scoreboardJNI.fTeamE);
-                std::string sourceSuffix = GetScoreboardTeamString(currentTeam, g_scoreboardJNI.fTeamF);
-                state.baseSuffix = GetTeamSuffixWithoutTimer(currentTeamName, sourceSuffix);
-            }
-
-            jobject localTeam = FindOrCreateScoreboardTeam(scoreboard, localTeamName);
-            if (localTeam) {
-                if (state.sourceHadTeam) CopyScoreboardTeamPresentation(currentTeam, localTeam);
-                SetTeamPrefixAndSuffix(localTeam, state.basePrefix, state.baseSuffix);
-                if (AddPlayerToScoreboardTeam(scoreboard, playerName, localTeamName)) {
-                    state.appliedPrefix = state.basePrefix;
-                    state.appliedSuffix = state.baseSuffix;
-                    stateIt = g_publicWinsTeamFormatCache.emplace(localTeamName, std::move(state)).first;
-                    ++changedCount;
-                }
-                else {
-                    RemoveScoreboardTeamByName(scoreboard, localTeamName);
-                }
-                g_env->DeleteLocalRef(localTeam);
-            }
-        }
-        if (currentTeam) g_env->DeleteLocalRef(currentTeam);
-        if (stateIt == g_publicWinsTeamFormatCache.end()) continue;
-
-        jobject localTeam = GetScoreboardTeamByName(scoreboard, localTeamName);
-        if (!localTeam) continue;
-
-        std::string currentPrefix = GetScoreboardTeamString(localTeam, g_scoreboardJNI.fTeamE);
-        std::string currentSuffix = GetScoreboardTeamString(localTeam, g_scoreboardJNI.fTeamF);
-        std::string compositionPrefix = stateIt->second.basePrefix;
-        if (!stateIt->second.appliedPrefix.empty() && currentPrefix != stateIt->second.appliedPrefix) {
-            compositionPrefix = currentPrefix;
-        }
-
-        std::string desiredPrefix = compositionPrefix;
-        std::string desiredBaseSuffix = stateIt->second.baseSuffix;
-        std::string label = cachedResult == PUBLIC_WINS_CACHED_NICKED
-            ? MakePublicNickedLabel()
-            : MakePublicWinsLabel(wins);
-        if (g_guiPublicWinsPosition == PUBLIC_WINS_POSITION_SUFFIX) {
-            desiredBaseSuffix = (g_guiPublicWinsSpaceBetweenUsername ? " " : "") + label + desiredBaseSuffix;
-        }
-        else {
-            const std::string separator = g_guiPublicWinsSpaceBetweenUsername ? " " : "";
-            if (NormalizePrefixTntTagPlacement(g_guiPublicWinsPrefixTntTagPlacement) ==
-                PREFIX_TNT_TAG_PLACEMENT_BEFORE) {
-                desiredPrefix = label + "\xC2\xA7" "r" + separator + compositionPrefix;
-            }
-            else {
-                MinecraftFormatState formatState = GetMinecraftFormatStateBefore(
-                    compositionPrefix, compositionPrefix.size());
-                desiredPrefix = compositionPrefix + label +
-                    RestoreMinecraftFormatState(formatState) + separator;
-            }
-        }
-
-        bool timerOnNametag = g_guiTimerNametagEnabled && g_timerActive && !g_betweenRoundsTimerActive;
-        std::string desiredSuffix = desiredBaseSuffix;
-        if (timerOnNametag) {
-            std::string timerSuffix = MakeTimerSuffix(GetDecimalSeconds());
-            desiredSuffix += timerSuffix;
-            TeamSuffixState& timerState = g_teamSuffixCache[localTeamName];
-            timerState.basePrefix = desiredPrefix;
-            timerState.baseSuffix = desiredBaseSuffix;
-            timerState.appliedPrefix = desiredPrefix;
-            timerState.appliedSuffix = desiredSuffix;
-            timerState.appliedTimerPrefix.clear();
-            timerState.appliedTimerSuffix = timerSuffix;
-        }
-        else {
-            g_teamSuffixCache.erase(localTeamName);
-        }
-
-        if ((currentPrefix != desiredPrefix || currentSuffix != desiredSuffix) &&
-            SetTeamPrefixAndSuffix(localTeam, desiredPrefix, desiredSuffix)) {
-            ++changedCount;
-        }
-        stateIt->second.appliedPrefix = desiredPrefix;
-        stateIt->second.appliedSuffix = desiredSuffix;
-        ++labelledCount;
-
-        g_env->DeleteLocalRef(localTeam);
-    }
-
-    g_env->DeleteLocalRef(playerArray);
-
-    for (auto it = g_publicWinsTeamFormatCache.begin(); it != g_publicWinsTeamFormatCache.end();) {
-        if (seenLocalTeams.find(it->first) != seenLocalTeams.end()) {
-            ++it;
-            continue;
-        }
-        ReleasePublicWinsLocalTeam(scoreboard, it->second, false);
-        it = g_publicWinsTeamFormatCache.erase(it);
-        ++changedCount;
-    }
-
-    g_env->DeleteLocalRef(scoreboard);
-    g_env->DeleteLocalRef(world);
-    if (changedCount > 0) {
-        DebugLog("Public wins team formatting updated changed=%d labelled=%d players=%d position=%s",
-            changedCount,
-            labelledCount,
-            (int)playerCount,
-            g_guiPublicWinsPosition == PUBLIC_WINS_POSITION_SUFFIX ? "suffix" : "prefix");
-    }
 }
 
 bool EnsureBadlionCachedFormattedNameField(jobject player) {
@@ -11227,7 +10006,6 @@ jstring JNICALL NameTagHookDispatch(JNIEnv* env, jclass, jobject player, jstring
     }
 
     bool changed = result != currentName;
-    if (changed) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 5 || (changed && dispatchNumber <= 20)) {
         DebugLog("Public wins nametag dispatch=%ld player=%s cacheHit=%d changed=%d displayLength=%u",
             dispatchNumber, identity.name.c_str(), publicCacheHit ? 1 : 0, changed ? 1 : 0,
@@ -11270,7 +10048,6 @@ jstring JNICALL PublicWinsTabNameHookDispatch(JNIEnv* env, jclass, jobject netwo
     }
 
     bool changed = result != originalResult;
-    if (changed) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 5 || (changed && dispatchNumber <= 20)) {
         DebugLog("Public wins tab dispatch=%ld player=%s uuidLength=%u cacheHit=%d timer=%d changed=%d displayLength=%u",
             dispatchNumber, identity.name.c_str(), (unsigned int)identity.uuid.size(),
@@ -11297,7 +10074,6 @@ jstring JNICALL PublicWinsApiTabTextHookDispatch(JNIEnv* env, jclass, jstring di
     bool matchedPlayer = false;
     std::string result = DecorateApiTabTextWithPublicWins(currentText, matchedPlayer);
     bool changed = result != currentText;
-    if (changed) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 10 || (changed && dispatchNumber <= 40)) {
         DebugLog("Public wins API tab dispatch=%ld matched=%d changed=%d textLength=%u",
             dispatchNumber, matchedPlayer ? 1 : 0, changed ? 1 : 0,
@@ -11354,7 +10130,6 @@ jstring JNICALL PublicWinsScoreFormatHookDispatch(
     std::string result = DecorateNameWithPublicResult(
         formatted, playerName, cachedResult, wins);
     bool changed = result != formatted;
-    if (changed) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 10 || (changed && dispatchNumber <= 40)) {
         DebugLog("Public wins scoreboard dispatch=%ld player=%s cacheHit=%d changed=%d team=%d",
             dispatchNumber,
@@ -11445,7 +10220,6 @@ jstring JNICALL PublicWinsRenderedNameHookDispatch(JNIEnv* env, jclass, jobject 
     std::string result = DecorateNameWithPublicResult(
         formatted, playerName, cachedResult, wins);
     bool changed = result != formatted;
-    if (changed) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 10 || (changed && dispatchNumber <= 40)) {
         DebugLog("Public wins rendered-name dispatch=%ld player=%s cacheHit=%d changed=%d",
             dispatchNumber,
@@ -11495,7 +10269,6 @@ jstring JNICALL PublicWinsRenderedComponentHookDispatch(JNIEnv* env, jclass, job
     bool matchedPlayer = false;
     std::string result = DecorateApiTabTextWithPublicWins(formatted, matchedPlayer);
     bool changed = result != formatted;
-    if (changed) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 10 || (changed && dispatchNumber <= 40)) {
         DebugLog("Public wins rendered-component dispatch=%ld matched=%d changed=%d",
             dispatchNumber,
@@ -11584,7 +10357,6 @@ jstring JNICALL LunarRenderedComponentHookDispatch(
             result = DecorateNameWithPublicResult(result, identity.name, cachedResult, wins);
         }
     }
-    if (result != formatted) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 10) {
         DebugLog("Public wins rendered-component dispatch=%ld player=%s cacheHit=%d timer=%d",
             dispatchNumber, identity.name.c_str(), cacheHit ? 1 : 0, timerActive ? 1 : 0);
@@ -13467,14 +12239,6 @@ void RestorePublicWinsTabNameHook(JNIEnv* env) {
         DebugLog("Public wins scoreboard format hook restored");
     }
 
-    if (g_publicWinsApiTabHookPatched && g_publicWinsApiTabRendererClass &&
-        !g_publicWinsOriginalApiTabRendererBytes.empty() &&
-        RedefineJavaClass(env, g_publicWinsApiTabRendererClass,
-            g_publicWinsOriginalApiTabRendererBytes, "Badlion API tab renderer Public wins restore")) {
-        g_publicWinsApiTabHookPatched = false;
-        DebugLog("Public wins API tab hook restored");
-    }
-
     if (g_publicWinsTabHookPatched && g_publicWinsTabOverlayClass &&
         !g_publicWinsOriginalTabOverlayBytes.empty() &&
         RedefineJavaClass(env, g_publicWinsTabOverlayClass, g_publicWinsOriginalTabOverlayBytes,
@@ -13511,7 +12275,6 @@ struct TntVisualJNIContext {
     jmethodID mCollectionIterator = nullptr;
     jmethodID mIteratorHasNext = nullptr;
     jmethodID mIteratorNext = nullptr;
-    jmethodID mSpriteGetFrameData = nullptr;
     jmethodID mSpriteGetX = nullptr;
     jmethodID mSpriteGetY = nullptr;
     jmethodID mSpriteGetWidth = nullptr;
@@ -13632,13 +12395,12 @@ bool InitTntVisualJNI() {
     g_env->DeleteLocalRef(spriteClassLocal);
     if (!g_tntVisualJNI.spriteClass) { g_env->ExceptionClear(); g_tntVisualJNI.failed = true; return false; }
 
-    g_tntVisualJNI.mSpriteGetFrameData = GetMethodIDCompat(g_env, g_tntVisualJNI.spriteClass, "a", "(I)[[I");
     g_tntVisualJNI.mSpriteGetX = GetMethodIDCompat(g_env, g_tntVisualJNI.spriteClass, "a", "()I");
     g_tntVisualJNI.mSpriteGetY = GetMethodIDCompat(g_env, g_tntVisualJNI.spriteClass, "b", "()I");
     g_tntVisualJNI.mSpriteGetWidth = GetMethodIDCompat(g_env, g_tntVisualJNI.spriteClass, "c", "()I");
     g_tntVisualJNI.mSpriteGetHeight = GetMethodIDCompat(g_env, g_tntVisualJNI.spriteClass, "d", "()I");
     g_tntVisualJNI.mSpriteGetName = GetMethodIDCompat(g_env, g_tntVisualJNI.spriteClass, "i", "()Ljava/lang/String;");
-    if (!g_tntVisualJNI.mSpriteGetFrameData || !g_tntVisualJNI.mSpriteGetX || !g_tntVisualJNI.mSpriteGetY ||
+    if (!g_tntVisualJNI.mSpriteGetX || !g_tntVisualJNI.mSpriteGetY ||
         !g_tntVisualJNI.mSpriteGetWidth || !g_tntVisualJNI.mSpriteGetHeight || !g_tntVisualJNI.mSpriteGetName) {
         g_env->ExceptionClear();
         g_tntVisualJNI.failed = true;
@@ -16318,8 +15080,7 @@ bool EnsureCosmicBackgroundCache(HDC targetDC, int clientW, int clientH) {
     return true;
 }
 
-bool DrawCosmicImageBackground(HDC hdc, const RECT& rect, float seconds) {
-    (void)seconds;
+bool DrawCosmicImageBackground(HDC hdc, const RECT& rect) {
     int width = rect.right - rect.left;
     int height = rect.bottom - rect.top;
     if (!EnsureCosmicBackgroundCache(hdc, width, height)) return false;
@@ -17048,7 +15809,7 @@ void DrawGuiBackground(HDC hdc, const RECT& rect) {
     }
 
     float seconds = GetGuiCosmicAnimationSeconds();
-    if (DrawCosmicImageBackground(hdc, rect, seconds)) {
+    if (DrawCosmicImageBackground(hdc, rect)) {
         DrawSelectedThemeAnimation(hdc, rect, seconds);
         return;
     }
@@ -19893,8 +18654,6 @@ void ShutdownInjectedJavaCallbacks(bool unregisterNatives) {
         InterlockedExchange(&g_runtimeClassCaptureEnabled, 0);
         g_jvmti->SetEventNotificationMode(
             JVMTI_DISABLE, JVMTI_EVENT_CLASS_FILE_LOAD_HOOK, nullptr);
-        g_jvmti->SetEventNotificationMode(
-            JVMTI_DISABLE, JVMTI_EVENT_BREAKPOINT, nullptr);
         jvmtiEventCallbacks callbacks = {};
         g_jvmti->SetEventCallbacks(&callbacks, sizeof(callbacks));
         g_sharedClassFileHookInstalled = false;
@@ -20111,14 +18870,12 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
             else if (!g_guiPublicWinsEnabled || !inHypixelTntTagGame) {
                 g_lastPublicWinsPrefetchMs = 0;
             }
-            PollSpeedTransitionDiagnostic(inTntTagGame);
             UpdateTagScoreboardVisibility(g_guiExtrasDisableTagScoreboard && inTntTagGame);
 
-            char colorCode = 'a';
             double serverSeconds = -1.0;
             bool serverHasDecimals = false;
             bool hasTimerNumber = !timer.empty() &&
-                ExtractTimerSeconds(timer, serverSeconds, serverHasDecimals, colorCode);
+                ExtractTimerSeconds(timer, serverSeconds, serverHasDecimals);
             int newSeconds = hasTimerNumber ? GetWholeTimerSeconds(serverSeconds) : -1;
             double rawCurrentRemaining = g_timerActive
                 ? GetRawDecimalSeconds()
@@ -20160,7 +18917,7 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
                         serverSeconds, serverHasDecimals ? 1 : 0);
                 }
                 SyncTimerToServerValue(
-                    serverSeconds, newSeconds, serverHasDecimals, '6', serverBreakStarting);
+                    serverSeconds, newSeconds, serverHasDecimals, serverBreakStarting);
                 g_lastRoundTimerSeenMs = nowMs;
                 g_timerActive = true;
             }
@@ -20181,7 +18938,7 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
                 g_lastRoundTimerSeenMs = nowMs;
 
                 SyncTimerToServerValue(
-                    serverSeconds, newSeconds, serverHasDecimals, colorCode, phaseChanged);
+                    serverSeconds, newSeconds, serverHasDecimals, phaseChanged);
                 g_timerActive = true;
             }
             else {
@@ -20207,7 +18964,6 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
                     g_betweenRoundsStartedAtMs = nowMs;
                     g_explosionSeconds = (int)std::ceil(g_betweenRoundDurationSeconds);
                     g_timerStartSeconds = g_betweenRoundDurationSeconds;
-                    g_explosionColorCode = '6';
                     QueryPerformanceCounter(&g_explosionSetAt);
                     g_timerActive = true;
                     DebugLog("Between-round timer started duration=%.3f trigger=%s learnedSamples=%u",
@@ -20322,7 +19078,6 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
                 if (!g_publicWinsCachedTabNames.empty()) {
                     ApplyPublicWinsToTabNameCaches(false);
                 }
-                if (!g_publicWinsTeamFormatCache.empty()) ApplyPublicWinsToPlayerTeams(false);
                 g_lastPublicWinsTeamUpdateMs = 0;
             }
 
@@ -20348,7 +19103,6 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
     if (!g_scoreboardTimerLineCache.empty()) ApplyDefaultScoreboardTimerEdit(false);
     if (!g_publicWinsCachedPlayerNames.empty()) ApplyPublicWinsToPlayerNameCaches(false);
     if (!g_publicWinsCachedTabNames.empty()) ApplyPublicWinsToTabNameCaches(false);
-    if (!g_publicWinsTeamFormatCache.empty()) ApplyPublicWinsToPlayerTeams(false);
     RestoreStoredTagScoreboardVisibility();
     if (g_tntVisualJNI.wheatApplied || g_tntVisualJNI.beaconApplied) {
         InterlockedExchange(&g_tntVisualRestoreCompleted, 0);
@@ -20389,7 +19143,6 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
     if (hookCallsFinished) MH_Uninitialize();
     SetUnhandledExceptionFilter(g_prevUnhandledExceptionFilter);
     DebugLog("MainThread shutdown complete restoring previous exception filter=%p", g_prevUnhandledExceptionFilter);
-    ReleaseSpeedTransitionDiagnosticJNI();
     if (g_jvm) g_jvm->DetachCurrentThread();
     if (!publicWinsStopped || !mutedVoiceStopped || !signOutStopped || !blendPointersRestored ||
         !javaHooksRestored || !hookCallsFinished || g_wndProcLeftInChain) {
