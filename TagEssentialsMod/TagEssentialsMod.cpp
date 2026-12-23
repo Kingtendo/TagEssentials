@@ -9702,8 +9702,6 @@ jmethodID g_publicWinsEntityGetName = nullptr;
 jmethodID g_publicWinsEntityGetDisplayName = nullptr;
 jmethodID g_publicWinsChatComponentGetFormattedText = nullptr;
 jmethodID g_lunarAdventureGetDisplayNameComponent = nullptr;
-jmethodID g_lunarAdventureTextContentGet = nullptr;
-jmethodID g_lunarAdventureTextContentSet = nullptr;
 jmethodID g_lunarAdventureComponentTextColored = nullptr;
 jmethodID g_lunarAdventureTextColorFromRgb = nullptr;
 jmethodID g_lunarAdventureComponentAppend = nullptr;
@@ -11811,49 +11809,12 @@ jobject JNICALL LunarAdventureNameHookDispatch(
     const bool timerActive = g_guiTimerNametagEnabled && g_timerActive &&
         !g_betweenRoundsTimerActive;
 
-    jmethodID contentGet = nullptr;
-    jmethodID contentSet = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_nameTagJniMutex);
-        if (!g_lunarAdventureTextContentGet || !g_lunarAdventureTextContentSet) {
-            jclass componentRuntimeClass = env->GetObjectClass(component);
-            if (componentRuntimeClass && !env->ExceptionCheck()) {
-                if (!g_lunarAdventureTextContentGet) {
-                    g_lunarAdventureTextContentGet = GetMethodIDCompat(env,
-                        componentRuntimeClass, "content", "()Ljava/lang/String;");
-                }
-                if (!g_lunarAdventureTextContentSet) {
-                    g_lunarAdventureTextContentSet = GetMethodIDCompat(env,
-                        componentRuntimeClass,
-                        "content",
-                        LunarAdventureDescriptor(env,
-                            "(Ljava/lang/String;)Lnet/kyori/adventure/text/TextComponent;").c_str());
-                }
-                env->DeleteLocalRef(componentRuntimeClass);
-            }
-            if (env->ExceptionCheck()) env->ExceptionClear();
-        }
-        contentGet = g_lunarAdventureTextContentGet;
-        contentSet = g_lunarAdventureTextContentSet;
-    }
-
-    std::string contentText;
-    if (contentGet) {
-        jstring contentString = (jstring)env->CallObjectMethod(component, contentGet);
-        if (contentString && !env->ExceptionCheck()) {
-            contentText = JStringToUtf8(env, contentString);
-        }
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        if (contentString) env->DeleteLocalRef(contentString);
-    }
-
     const LONG dispatchNumber = InterlockedIncrement(&g_lunarAdventureNametagDispatchCount);
     if (dispatchNumber <= 30) {
-        DebugLog("Lunar Adventure nametag dispatch=%ld player=%d active=%d content=%s",
+        DebugLog("Lunar Adventure nametag dispatch=%ld player=%d active=%d",
             dispatchNumber,
             isPlayer ? 1 : 0,
-            timerActive ? 1 : 0,
-            contentText.c_str());
+            timerActive ? 1 : 0);
     }
     if (!isPlayer || !timerActive || !EnsureLunarAdventureFormattingJni(env)) return component;
 
