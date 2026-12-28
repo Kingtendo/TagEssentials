@@ -11,6 +11,7 @@
 #include <string>
 #include <algorithm>
 #include <cwctype>
+#include <iterator>
 #include <vector>
 #include <compressapi.h>
 #include "resource.h"
@@ -26,9 +27,15 @@ public:
             return false;
         }
 
-        DWORD pid = FindMinecraftProcess();
+        std::wstring unsupportedJava;
+        DWORD pid = FindMinecraftProcess(unsupportedJava);
         if (!pid) {
-            ShowError(L"Supported Badlion, Lunar Client or One Client 1.8.9 javaw.exe not running!");
+            std::wstring message =
+                L"Supported Badlion, Lunar Client or One Client 1.8.9 javaw.exe not running!";
+            if (!unsupportedJava.empty()) {
+                message += L"\n\nJava is running, but not from a supported client:" + unsupportedJava;
+            }
+            ShowError(message);
             DeleteFileW(stagedDllPath.c_str());
             return false;
         }
@@ -683,7 +690,39 @@ private:
         return 0;
     }
 
-    static DWORD FindMinecraftProcess() {
+    // Lunar can keep its files in another folder or run on a replaced Java, so
+    // its path is not always recognisable. Its window title names the client.
+    static BOOL CALLBACK CollectLunarWindow(HWND window, LPARAM parameter) {
+        constexpr wchar_t kLunarTitle[] = L"Lunar Client 1.8.9";
+        wchar_t title[128] = {};
+        if (IsWindowVisible(window) &&
+            GetWindowTextW(window, title, static_cast<int>(std::size(title))) > 0 &&
+            wcsncmp(title, kLunarTitle, std::size(kLunarTitle) - 1) == 0) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(window, &pid);
+            if (pid) reinterpret_cast<std::vector<DWORD>*>(parameter)->push_back(pid);
+        }
+        return TRUE;
+    }
+
+    static bool IsJavaExecutable(const wchar_t* name) {
+        return _wcsicmp(name, L"javaw.exe") == 0 || _wcsicmp(name, L"java.exe") == 0;
+    }
+
+    // People post screenshots of the error, so leave the Windows user name out.
+    static std::wstring HideUserProfile(const std::wstring& path) {
+        const std::wstring profile = GetEnvironmentValue(L"USERPROFILE");
+        if (!profile.empty() && path.size() > profile.size() && path[profile.size()] == L'\\' &&
+            _wcsnicmp(path.c_str(), profile.c_str(), profile.size()) == 0) {
+            return L"%USERPROFILE%" + path.substr(profile.size());
+        }
+        return path;
+    }
+
+    static DWORD FindMinecraftProcess(std::wstring& unsupportedJava) {
+        std::vector<DWORD> lunarWindows;
+        EnumWindows(CollectLunarWindow, reinterpret_cast<LPARAM>(&lunarWindows));
+
         HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (hSnap == INVALID_HANDLE_VALUE) return 0;
 
@@ -695,6 +734,16 @@ private:
             do {
                 std::wstring imagePath = GetProcessImagePath(pe.th32ProcessID);
                 int score = ScoreMinecraftProcess(pe, imagePath);
+                if (IsJavaExecutable(pe.szExeFile)) {
+                    if (std::find(lunarWindows.begin(), lunarWindows.end(), pe.th32ProcessID) !=
+                        lunarWindows.end()) {
+                        score = 1200;
+                    }
+                    if (score < 800) {
+                        unsupportedJava += L"\n" +
+                            (imagePath.empty() ? std::wstring(pe.szExeFile) : HideUserProfile(imagePath));
+                    }
+                }
                 if (score > bestScore) {
                     bestScore = score;
                     bestPid = pe.th32ProcessID;
