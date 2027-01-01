@@ -11,6 +11,7 @@
 #include <string>
 #include <algorithm>
 #include <cwctype>
+#include <iterator>
 #include <vector>
 #include <compressapi.h>
 #include "resource.h"
@@ -26,9 +27,15 @@ public:
             return false;
         }
 
-        DWORD pid = FindMinecraftProcess();
+        std::wstring unsupportedJava;
+        DWORD pid = FindMinecraftProcess(unsupportedJava);
         if (!pid) {
-            ShowError(L"Supported Badlion, Lunar Client or One Client 1.8.9 javaw.exe not running!");
+            std::wstring message =
+                L"Supported Badlion, Lunar Client, One Client or CheatBreaker 1.8.9 javaw.exe not running!";
+            if (!unsupportedJava.empty()) {
+                message += L"\n\nJava is running, but not from a supported client:" + unsupportedJava;
+            }
+            ShowError(message);
             DeleteFileW(stagedDllPath.c_str());
             return false;
         }
@@ -103,31 +110,6 @@ private:
         DWORD attributes = GetFileAttributesW(path.c_str());
         return attributes != INVALID_FILE_ATTRIBUTES &&
             (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
-    }
-
-    static bool FileContentEquals(const std::wstring& path, const void* bytes, DWORD byteCount) {
-        HANDLE fileHandle = CreateFileW(
-            path.c_str(),
-            GENERIC_READ,
-            FILE_SHARE_READ,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr);
-        if (fileHandle == INVALID_HANDLE_VALUE) return false;
-
-        LARGE_INTEGER fileSize = {};
-        bool equal = GetFileSizeEx(fileHandle, &fileSize) && fileSize.QuadPart == (LONGLONG)byteCount;
-        if (equal) {
-            std::vector<BYTE> existing(byteCount);
-            DWORD bytesRead = 0;
-            equal = byteCount == 0 ||
-                (ReadFile(fileHandle, existing.data(), byteCount, &bytesRead, nullptr) &&
-                    bytesRead == byteCount &&
-                    std::memcmp(existing.data(), bytes, byteCount) == 0);
-        }
-        CloseHandle(fileHandle);
-        return equal;
     }
 
     static bool EnsureDirectoryTree(const std::wstring& path) {
@@ -284,6 +266,22 @@ private:
             resourceSize,
             L"DLL",
             true);
+    }
+
+    static bool FileHasContent(const std::wstring& path, const void* bytes, DWORD byteCount) {
+        HANDLE fileHandle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (fileHandle == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER fileSize = {};
+        bool same = GetFileSizeEx(fileHandle, &fileSize) && fileSize.QuadPart == byteCount;
+        if (same) {
+            std::vector<BYTE> existing(byteCount);
+            DWORD bytesRead = 0;
+            same = ReadFile(fileHandle, existing.data(), byteCount, &bytesRead, nullptr) &&
+                bytesRead == byteCount && memcmp(existing.data(), bytes, byteCount) == 0;
+        }
+        CloseHandle(fileHandle);
+        return same;
     }
 
     static bool WriteBytesToFile(
@@ -537,7 +535,6 @@ private:
         if (!HasResource(IDR_TAGESSENTIALS_PUBLIC_HELPERS)) return true;
 
         std::wstring configPath = runtimeDir + L"\\public_helpers_server.txt";
-
         const void* bytes = nullptr;
         DWORD size = 0;
         if (!LoadResourceBytes(
@@ -548,11 +545,19 @@ private:
             true)) {
             return false;
         }
+        // The runtime folder survives an update, so a file from an older build
+        // can still name an old server or token.
+        if (FileHasContent(configPath, bytes, size)) return true;
 
-        // Always resync with the embedded copy: the runtime folder is reused across
-        // releases, so keeping an existing file would pin users to an old server address.
-        if (FileExists(configPath) && FileContentEquals(configPath, bytes, size)) return true;
-        return WriteBytesToFile(configPath, bytes, size, L"Public Helpers configuration");
+        const bool hadConfig = FileExists(configPath);
+        const std::wstring newPath = configPath + L".new";
+        if (!WriteBytesToFile(newPath, bytes, size, L"Public Helpers configuration")) return false;
+        if (MoveFileExW(newPath.c_str(), configPath.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+        DeleteFileW(newPath.c_str());
+        // In use or write-protected: the old file is better than not starting.
+        if (hadConfig) return true;
+        ShowError(L"Failed to create the Public Helpers configuration file.");
+        return false;
     }
 
     static bool StageEmbeddedRuntime(
@@ -680,12 +685,47 @@ private:
         if (lowerPath.find(L"badlion client") != std::wstring::npos) return 800;
         // One Client (Polyfrost) runs its own Java runtime under %APPDATA%.
         if (lowerPath.find(L"\\polyfrost\\oneclient\\") != std::wstring::npos) return 900;
+        // CheatBreaker also brings its own Java runtime under %APPDATA%, in "jre"
+        // before launcher 2026.12 and in "jres" since.
+        if (lowerPath.find(L"\\cheatbreaker\\jre") != std::wstring::npos) return 950;
         if (lowerPath.find(L"\\program files\\java\\") != std::wstring::npos) return -100;
         if (lowerPath.find(L"\\javaw.exe") != std::wstring::npos) return 10;
         return 0;
     }
 
-    static DWORD FindMinecraftProcess() {
+    // Lunar can keep its files in another folder or run on a replaced Java, so
+    // its path is not always recognisable. Its window title names the client.
+    static BOOL CALLBACK CollectLunarWindow(HWND window, LPARAM parameter) {
+        constexpr wchar_t kLunarTitle[] = L"Lunar Client 1.8.9";
+        wchar_t title[128] = {};
+        if (IsWindowVisible(window) &&
+            GetWindowTextW(window, title, static_cast<int>(std::size(title))) > 0 &&
+            wcsncmp(title, kLunarTitle, std::size(kLunarTitle) - 1) == 0) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(window, &pid);
+            if (pid) reinterpret_cast<std::vector<DWORD>*>(parameter)->push_back(pid);
+        }
+        return TRUE;
+    }
+
+    static bool IsJavaExecutable(const wchar_t* name) {
+        return _wcsicmp(name, L"javaw.exe") == 0 || _wcsicmp(name, L"java.exe") == 0;
+    }
+
+    // People post screenshots of the error, so leave the Windows user name out.
+    static std::wstring HideUserProfile(const std::wstring& path) {
+        const std::wstring profile = GetEnvironmentValue(L"USERPROFILE");
+        if (!profile.empty() && path.size() > profile.size() && path[profile.size()] == L'\\' &&
+            _wcsnicmp(path.c_str(), profile.c_str(), profile.size()) == 0) {
+            return L"%USERPROFILE%" + path.substr(profile.size());
+        }
+        return path;
+    }
+
+    static DWORD FindMinecraftProcess(std::wstring& unsupportedJava) {
+        std::vector<DWORD> lunarWindows;
+        EnumWindows(CollectLunarWindow, reinterpret_cast<LPARAM>(&lunarWindows));
+
         HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (hSnap == INVALID_HANDLE_VALUE) return 0;
 
@@ -697,6 +737,16 @@ private:
             do {
                 std::wstring imagePath = GetProcessImagePath(pe.th32ProcessID);
                 int score = ScoreMinecraftProcess(pe, imagePath);
+                if (IsJavaExecutable(pe.szExeFile)) {
+                    if (std::find(lunarWindows.begin(), lunarWindows.end(), pe.th32ProcessID) !=
+                        lunarWindows.end()) {
+                        score = 1200;
+                    }
+                    if (score < 800) {
+                        unsupportedJava += L"\n" +
+                            (imagePath.empty() ? std::wstring(pe.szExeFile) : HideUserProfile(imagePath));
+                    }
+                }
                 if (score > bestScore) {
                     bestScore = score;
                     bestPid = pe.th32ProcessID;

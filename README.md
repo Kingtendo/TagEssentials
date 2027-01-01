@@ -1,9 +1,9 @@
 # TagEssentials
 
 TagEssentials is a Windows x64 utility mod for Minecraft 1.8.9 on Badlion,
-Lunar Client and One Client. It embeds a native module in a small launcher and
-adds TNT Tag quality of life features without modifying the client installation
-on disk.
+Lunar Client, One Client and CheatBreaker. It embeds a native module in a small
+launcher and adds TNT Tag quality of life features without modifying the client
+installation on disk.
 
 > [!WARNING]
 > TagEssentials uses DLL injection and runtime hooks. That technique can trigger
@@ -26,9 +26,11 @@ through the [PrimeTag Discord](https://discord.gg/primetag).
   the current session so the decimal countdown better matches the actual end.
   The between-round countdown on the overlay and crosshair display is optional.
 * Sound alerts for Speed III and Slowness transitions.
-* Snaplook support on Badlion and One Client (Lunar already provides its own
-  implementation).
+* Snaplook support on Badlion, One Client and CheatBreaker (Lunar already
+  provides its own implementation).
 * TNT Tag visual options such as wheat stage and beacon beam overrides.
+* Optional Real Ping overlay: the delay you feel on your own hits, measured from
+  sending an attack until the server's hurt status comes back.
 * Optional wins labels in nametags and the tab list through the privacy limited
   Public Helpers backend, with confirmed nicked players shown as `[NICKED]`.
 * Optional Mineflayer based muted voice helper with Microsoft authentication.
@@ -38,19 +40,23 @@ through the [PrimeTag Discord](https://discord.gg/primetag).
 ## Supported environment
 
 * Windows 10 or 11, x64.
-* Badlion Client, Lunar Client or One Client (Fabric) running Minecraft 1.8.9.
+* Badlion Client, Lunar Client, One Client (Fabric) or CheatBreaker running
+  Minecraft 1.8.9. CheatBreaker uses its own names, so only the builds listed in
+  `tools/cheatbreaker-matcher/builds/` work; its README explains how to add one.
 * Visual Studio 2022 with **Desktop development with C++** to build.
 * A JDK with `JAVA_HOME` set (Temurin 21 is used by CI).
 * Node.js 22 or newer for the optional muted voice helper tests. The standalone
-  release script downloads a pinned Node.js runtime when a suitable local version
-  is not available.
+  release script downloads and embeds its own pinned Node.js runtime.
 
 Client updates can change obfuscated classes and break compatibility. A build
 succeeding does not prove that every hook still works against a newly updated
 client.
 
 The current revision has been manually smoke tested on Badlion, Lunar Client
-and One Client with Minecraft 1.8.9.
+and One Client with Minecraft 1.8.9. CheatBreaker support was tested in
+the game with an earlier revision, on the client's 2026-12-29 build and a local
+server imitating a TNT Tag round, without the muted voice helper. Its 2026-01-06
+build was only tested outside the game.
 
 ## Build from source
 
@@ -90,6 +96,11 @@ npm ci --omit=dev
 
 Authentication data is written to `.mineflayer-auth` and configuration to
 `mutedVoiceBot.config.json`. Both are ignored by Git and must remain private.
+
+If `mc.hypixel.net` cannot be reached, the helper retries once through the
+`fallbackHost` in that config, a third party relay. Set it to `""` to turn the
+fallback off.
+
 The standalone maintainer build handles this runtime setup automatically.
 
 ## Optional Public Helpers backend
@@ -117,8 +128,8 @@ access control speed bump, not a secret; server side limits are still required.
 ## Project layout
 
 * `TagEssentials.cpp`: launcher and embedded module loader.
-* `TagEssentialsMod/`: injected native mod and the generated Lunar (MCP/SRG)
-  and One Client (Ornithe intermediary) mapping tables.
+* `TagEssentialsMod/`: injected native mod and the generated Lunar (MCP/SRG),
+  One Client (Ornithe intermediary) and CheatBreaker mapping tables.
 * `assets/`: embedded UI theme images.
 * `public-helpers-server/`: optional wins only service.
 * `mutedVoiceBot.js`: optional Mineflayer helper.
@@ -133,4 +144,5 @@ mapping data terms are listed in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 TagEssentials is an independent project and is not affiliated with or endorsed
-by Mojang, Microsoft, Hypixel, Badlion, Lunar Client, or Polyfrost.
+by Mojang, Microsoft, Hypixel, Badlion, Lunar Client, Polyfrost, or
+CheatBreaker.

@@ -65,28 +65,16 @@ function Resolve-MSBuild {
         throw "MSBuild was not found. Install Visual Studio 2022 with Desktop development with C++."
     }
 
-    $installationPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+    $installationPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     if (-not $installationPath) {
-        throw "A Visual Studio installation containing MSBuild was not found."
+        throw "A Visual Studio installation with Desktop development with C++ was not found."
     }
     return Join-Path $installationPath "MSBuild\Current\Bin\MSBuild.exe"
 }
 
-function Get-NodeMajorVersion {
-    param([Parameter(Mandatory = $true)][string]$NodePath)
-
-    $versionText = & $NodePath --version
-    if ($LASTEXITCODE -ne 0 -or $versionText -notmatch '^v(\d+)') { return 0 }
-    return [int]$Matches[1]
-}
-
-function Ensure-Node22Toolchain {
-    $installedNode = Get-Command node.exe -ErrorAction SilentlyContinue
-    $installedNpm = Get-Command npm.cmd -ErrorAction SilentlyContinue
-    if ($installedNode -and $installedNpm -and (Get-NodeMajorVersion $installedNode.Source) -ge 22) {
-        return @($installedNode.Source, $installedNpm.Source, (Split-Path -Parent $installedNode.Source))
-    }
-
+# Always embed the pinned version. THIRD_PARTY_NOTICES.md names it, and its
+# archive holds the license that an installed Node.js does not come with.
+function Get-PinnedNodeToolchain {
     New-Item -ItemType Directory -Path $nodeCacheDirectory -Force | Out-Null
     $nodeArchiveName = Split-Path -Leaf $nodeArchivePath
     $nodeUrl = "https://nodejs.org/dist/$NodeVersion/$nodeArchiveName"
@@ -125,6 +113,10 @@ if ([IO.Path]::GetFileName($ExecutableName) -ne $ExecutableName -or
     throw "ExecutableName must be a filename ending in .exe."
 }
 
+if (-not $env:JAVA_HOME -or -not (Test-Path -LiteralPath (Join-Path $env:JAVA_HOME "include\jni.h") -PathType Leaf)) {
+    throw "Set JAVA_HOME to a JDK (Temurin 21 is used by CI). The native module needs its JNI headers."
+}
+
 $msbuildPath = Resolve-MSBuild
 New-Item -ItemType Directory -Path $buildDirectory -Force | Out-Null
 New-Item -ItemType Directory -Path $standaloneBuildDirectory -Force | Out-Null
@@ -142,7 +134,7 @@ if (-not (Test-Path -LiteralPath $packerExecutable -PathType Leaf)) {
     throw "The runtime bundle packer was not built: $packerExecutable"
 }
 
-$nodeTools = Ensure-Node22Toolchain
+$nodeTools = Get-PinnedNodeToolchain
 $nodeExecutablePath = $nodeTools[0]
 $npmExecutablePath = $nodeTools[1]
 $nodePackageDirectoryPath = $nodeTools[2]
@@ -164,7 +156,7 @@ finally {
 }
 
 Copy-Item -LiteralPath $nodeExecutablePath -Destination (Join-Path $runtimeDirectory "node.exe") -Force
-Copy-Item -LiteralPath (Join-Path $nodePackageDirectoryPath "LICENSE") -Destination (Join-Path $runtimeDirectory "NODE_LICENSE.txt") -Force -ErrorAction SilentlyContinue
+Copy-Item -LiteralPath (Join-Path $nodePackageDirectoryPath "LICENSE") -Destination (Join-Path $runtimeDirectory "NODE_LICENSE.txt") -Force
 Remove-Item -LiteralPath (Join-Path $runtimeDirectory "node_modules\.bin") -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath (Join-Path $runtimeDirectory "node_modules\.package-lock.json") -Force -ErrorAction SilentlyContinue
 
@@ -189,8 +181,8 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $resourceLines = @(
     '#include "../resource.h"',
     '',
-    'IDR_TAGESSENTIALS_RUNTIME RCDATA EMBEDDED_RUNTIME_BUNDLE',
-    'IDR_TAGESSENTIALS_RUNTIME_VERSION RCDATA EMBEDDED_RUNTIME_VERSION'
+    'IDR_TAGESSENTIALS_RUNTIME RCDATA "mutedVoiceRuntime.bundle"',
+    'IDR_TAGESSENTIALS_RUNTIME_VERSION RCDATA "mutedVoiceRuntime.version"'
 )
 
 if (Test-Path -LiteralPath $publicHelpersSource -PathType Leaf) {
@@ -199,11 +191,12 @@ if (Test-Path -LiteralPath $publicHelpersSource -PathType Leaf) {
         $publicHelpersLines[0] -notmatch '^https://[^/\s]+(?:/.*)?$' -or
         $publicHelpersLines[0] -match 'example\.com' -or
         $publicHelpersLines[1].Length -lt 24 -or
-        $publicHelpersLines[1] -match '^replace-') {
+        $publicHelpersLines[1] -match '^replace[-_]') {
         throw "public_helpers_server.txt exists but is invalid. Fix it or remove it to build without Public Helpers."
     }
-    Copy-Item -LiteralPath $publicHelpersSource -Destination $publicHelpersBundlePath -Force
-    $resourceLines += 'IDR_TAGESSENTIALS_PUBLIC_HELPERS RCDATA EMBEDDED_PUBLIC_HELPERS'
+    # The mod reads exactly line 1 and line 2 and does not accept a byte order mark.
+    [IO.File]::WriteAllText($publicHelpersBundlePath, "$($publicHelpersLines[0])`n$($publicHelpersLines[1])`n", $utf8NoBom)
+    $resourceLines += 'IDR_TAGESSENTIALS_PUBLIC_HELPERS RCDATA "public_helpers_server.txt"'
 } else {
     Remove-Item -LiteralPath $publicHelpersBundlePath -Force -ErrorAction SilentlyContinue
 }

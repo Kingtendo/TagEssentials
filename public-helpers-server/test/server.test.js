@@ -13,7 +13,8 @@ import {
   WinsService,
   createRequestHandler,
   isMinecraftUsername,
-  normalizeUuid
+  normalizeUuid,
+  startServer
 } from '../server.js';
 
 const UUID = '1234567890abcdef1234567890abcdef';
@@ -274,6 +275,59 @@ test('rejected client requests cannot consume the shared request budget', async 
   for (let i = 0; i < 5; i += 1) assert.equal(await request('client-a'), 429);
   assert.equal(await request('client-b'), 200);
   assert.equal(await request('client-c'), 429);
+});
+
+test('only the address added by the proxy decides the client limit', async () => {
+  const handler = createRequestHandler({
+    service: { async lookup() { return { status: 200, body: { ok: true } }; } },
+    clientToken: 'test-token',
+    clientLimiter: new FixedWindowLimiter({ limit: 1, windowMs: 300000 }),
+    globalLimiter: new FixedWindowLimiter({ limit: 100, windowMs: 300000 }),
+    trustProxy: true
+  });
+  const statuses = [];
+  for (const forwarded of ['10.0.0.1, 198.51.100.7', '10.0.0.2, 198.51.100.7', '198.51.100.8']) {
+    await handler({
+      method: 'GET', url: `/v1/tnttag/wins?uuid=${UUID}&name=Mike`,
+      headers: { 'x-public-helpers-token': 'test-token', 'x-forwarded-for': forwarded }, socket: {}
+    }, { writeHead(status) { statuses.push(status); }, end() {} });
+  }
+  assert.deepEqual(statuses, [200, 429, 200]);
+});
+
+test('unread upstream error bodies are released', async () => {
+  let cancelled = 0;
+  const failure = (status) => ({
+    ...hypixelResponse(null, status),
+    body: { async cancel() { cancelled += 1; } }
+  });
+  let status = 503;
+  const service = new WinsService({
+    apiKey: 'test',
+    cache: new MemoryCache(),
+    budget: new SlidingWindowBudget({ limit: 10, windowMs: 300000 }),
+    cacheTtlMs: 3600000,
+    staleTtlMs: 86400000,
+    fetchImpl: async () => failure(status),
+    identityFetchImpl: async () => failure(503)
+  });
+  for (status of [503, 429]) await service.lookup(UUID, 'Mike');
+  assert.equal(cancelled, 2);
+  await service.confirmMinecraftIdentity(UUID, 'Mike');
+  assert.equal(cancelled, 3);
+});
+
+test('the server refuses to start with the example secrets', async (context) => {
+  const example = await fs.readFile(new URL('../.env.example', import.meta.url), 'utf8');
+  const values = Object.fromEntries(example.split(/\r?\n/).map((line) => line.split('=')).filter((pair) => pair.length === 2));
+  const saved = { ...process.env };
+  context.after(() => { process.env = saved; });
+  process.env.HYPIXEL_API_KEY = values.HYPIXEL_API_KEY;
+  process.env.PUBLIC_HELPERS_TOKEN = 'a-real-random-token-with-enough-length';
+  await assert.rejects(startServer(), /HYPIXEL_API_KEY/);
+  process.env.HYPIXEL_API_KEY = 'real-key';
+  process.env.PUBLIC_HELPERS_TOKEN = values.PUBLIC_HELPERS_TOKEN;
+  await assert.rejects(startServer(), /PUBLIC_HELPERS_TOKEN/);
 });
 
 test('cache saves evict expired players even when nobody looks them up again', async (context) => {

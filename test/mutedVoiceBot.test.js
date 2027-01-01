@@ -8,20 +8,23 @@ const vm = require('node:vm');
 const scriptPath = path.join(__dirname, '..', 'mutedVoiceBot.js');
 const source = fs.readFileSync(scriptPath, 'utf8');
 
-function createHarness({ failFirst = false, quitThrows = false } = {}) {
+const DEFAULT_TEST_CONFIG = JSON.stringify({ username: 'TestAccount', partyOwnerUsername: 'Owner' });
+
+function createHarness({ failFirst = false, quitThrows = false, configText = DEFAULT_TEST_CONFIG } = {}) {
   const bots = [];
   const children = [];
   const timers = new Set();
+  const exits = [];
   let acceptSocket;
   const server = new EventEmitter();
   server.listen = (_port, _host, callback) => callback();
   server.close = (callback) => callback?.();
   const fakeProcess = new EventEmitter();
-  Object.assign(fakeProcess, { argv: ['node', scriptPath], env: {}, platform: 'win32', exit() {} });
+  Object.assign(fakeProcess, { argv: ['node', scriptPath], env: {}, platform: 'win32', exit(code) { exits.push(code); } });
   const modules = {
     fs: {
       appendFileSync() {}, existsSync: () => true, mkdirSync() {}, rmSync() {},
-      readFileSync: () => JSON.stringify({ username: 'TestAccount', partyOwnerUsername: 'Owner' })
+      readFileSync: () => configText
     },
     net: { createServer(callback) { acceptSocket = callback; return server; } },
     path,
@@ -52,8 +55,8 @@ function createHarness({ failFirst = false, quitThrows = false } = {}) {
   const context = vm.createContext({
     require(name) { assert.ok(name in modules, `unexpected module ${name}`); return modules[name]; },
     __dirname: path.dirname(scriptPath), process: fakeProcess,
-    setTimeout(callback) {
-      const timer = { callback, unref() {} };
+    setTimeout(callback, delay) {
+      const timer = { callback, delay, unref() {} };
       timers.add(timer);
       return timer;
     },
@@ -61,10 +64,25 @@ function createHarness({ failFirst = false, quitThrows = false } = {}) {
   });
   vm.runInContext(`${source}\n;globalThis.testApi = {
     createBot, stopBot, queueChat, openExternalUrl, openTextFile,
-    get bot() { return bot; }, get status() { return status; },
+    get bot() { return bot; }, get status() { return status; }, get statusMessage() { return statusMessage; },
     get auth() { return latestAuthPrompt; }, get queued() { return chatQueue.length; }
   };`, context, { filename: scriptPath });
-  return { api: context.testApi, bots, children, timers, acceptSocket: (socket) => acceptSocket(socket) };
+  const connect = () => {
+    const socket = new EventEmitter();
+    Object.assign(socket, {
+      destroyed: false, written: [], setEncoding() {},
+      write(data) { this.written.push(data); }, destroy() { this.destroyed = true; }
+    });
+    acceptSocket(socket);
+    return socket;
+  };
+  const runTimer = (delay) => {
+    const timer = [...timers].find((candidate) => candidate.delay === delay);
+    assert.ok(timer, `no timer with delay ${delay}`);
+    timers.delete(timer);
+    timer.callback();
+  };
+  return { api: context.testApi, bots, children, timers, exits, connect, runTimer };
 }
 
 test('late events from a signed out bot cannot overwrite a new connection', () => {
@@ -181,10 +199,109 @@ test('browser and editor spawn errors have handlers', () => {
 });
 
 test('control connections cannot buffer unlimited unterminated input', () => {
-  const { acceptSocket } = createHarness();
-  const socket = new EventEmitter();
-  Object.assign(socket, { destroyed: false, setEncoding() {}, write() {}, destroy() { this.destroyed = true; } });
-  acceptSocket(socket);
+  const { connect } = createHarness();
+  const socket = connect();
   socket.emit('data', 'x'.repeat(65537));
   assert.equal(socket.destroyed, true);
+});
+
+test('a web page posting to the control port cannot run commands', () => {
+  const { api, bots, connect } = createHarness();
+  api.createBot();
+  bots[0].emit('login');
+  const page = connect();
+  page.emit('data', 'POST / HTTP/1.1\r\nHost: 127.0.0.1:49623\r\n\r\n{"cmd":"sendChat","message":"hi"}\n');
+  assert.equal(page.destroyed, true);
+  assert.equal(api.queued, 0);
+
+  const mod = connect();
+  mod.emit('data', '{"cmd":"sendChat","message":"hi"}\n');
+  assert.equal(mod.destroyed, false);
+  assert.equal(api.queued, 1);
+});
+
+test('the process exits when the game disappears without a shutdown command', () => {
+  const { api, bots, connect, runTimer, exits } = createHarness();
+  const mod = connect();
+  mod.emit('data', '{"cmd":"start"}\n');
+  bots[0].emit('login');
+  mod.emit('close');
+  assert.equal(api.status, 'online');
+  runTimer(15000);
+  bots[0].emit('end', 'quit');
+  assert.equal(api.status, 'offline');
+  runTimer(250);
+  assert.deepEqual(exits, [0]);
+});
+
+test('reconnecting to the control port cancels the pending exit', () => {
+  const { connect, timers } = createHarness();
+  assert.equal(timers.size, 0, 'a bot started by hand must keep waiting for its first client');
+  connect().emit('close');
+  assert.equal(timers.size, 1);
+  connect();
+  assert.equal(timers.size, 0);
+});
+
+test('a kick reason stays visible after the connection closes', () => {
+  const { api, bots } = createHarness();
+  api.createBot();
+  bots[0].emit('login');
+  bots[0].emit('kicked', '{"text":"","extra":[{"color":"red","text":"You are banned"},{"text":" for 30d"}]}');
+  bots[0].emit('end', 'socketClosed');
+  assert.equal(api.bot, null);
+  assert.equal(api.status, 'error');
+  assert.equal(api.statusMessage, 'kicked: You are banned for 30d');
+});
+
+test('an unreadable packet does not take an online bot out of service', () => {
+  const { api, bots, runTimer } = createHarness();
+  api.createBot();
+  bots[0].emit('login');
+  bots[0].emit('error', new Error('Deserialization error for play.toClient'));
+  assert.equal(api.status, 'online');
+  api.queueChat('still here');
+  runTimer(0);
+  assert.deepEqual(bots[0].sent, ['still here']);
+});
+
+test('a lost connection reports its error', () => {
+  const { api, bots } = createHarness();
+  api.createBot();
+  bots[0].emit('login');
+  bots[0].emit('error', new Error('read ECONNRESET'));
+  bots[0].emit('end', 'socketClosed');
+  assert.equal(api.status, 'error');
+  assert.equal(api.statusMessage, 'read ECONNRESET');
+});
+
+test('a failed sign in without a disconnect event can be started again', () => {
+  const { api, bots } = createHarness();
+  api.createBot();
+  bots[0].emit('error', new Error('sign in failed'));
+  bots[1].emit('error', new Error('sign in failed'));
+  assert.equal(api.bot, null);
+  assert.equal(api.status, 'error');
+  assert.equal(api.statusMessage, 'sign in failed');
+  api.createBot();
+  assert.equal(bots.length, 3);
+});
+
+test('an empty fallbackHost turns the fallback off', () => {
+  const { api, bots } = createHarness({ configText: '{"username":"TestAccount","fallbackHost":""}' });
+  api.createBot();
+  bots[0].emit('error', new Error('read ECONNRESET'));
+  assert.equal(bots.length, 1);
+  assert.equal(api.status, 'error');
+});
+
+test('the config may have a byte order mark, and broken JSON is reported as such', () => {
+  const marked = createHarness({ configText: `\uFEFF${DEFAULT_TEST_CONFIG}` });
+  marked.api.createBot();
+  assert.equal(marked.bots[0].options.username, 'TestAccount');
+
+  const broken = createHarness({ configText: '{"username":"TestAccount",}' });
+  broken.api.createBot();
+  assert.equal(broken.bots.length, 0);
+  assert.match(broken.api.statusMessage, /not valid JSON/);
 });

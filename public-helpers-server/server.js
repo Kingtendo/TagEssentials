@@ -29,6 +29,16 @@ function safeTokenEqual(actual, expected) {
   return crypto.timingSafeEqual(actualBuffer, expectedBuffer);
 }
 
+// The example files ship with placeholders that would pass the length check.
+function isPlaceholder(value) {
+  return /^replace[-_]with[-_]/i.test(value);
+}
+
+// An unread error body keeps its connection open until garbage collection.
+function discardBody(response) {
+  response.body?.cancel().catch(() => {});
+}
+
 function jsonResponse(response, status, body, extraHeaders = {}) {
   const payload = Buffer.from(JSON.stringify(body));
   response.writeHead(status, {
@@ -335,7 +345,10 @@ export class WinsService {
     // Minecraft account behind it. In an authenticated Hypixel player list,
     // that is a definitive nick signature.
     if (response.status === 204) return { confirmed: true, profileName: null };
-    if (!response.ok) return { confirmed: false, profileName: null };
+    if (!response.ok) {
+      discardBody(response);
+      return { confirmed: false, profileName: null };
+    }
 
     let profile;
     try {
@@ -363,6 +376,7 @@ export class WinsService {
       throw Object.assign(new Error('Hypixel request failed', { cause }), { publicCode: 'upstream_unavailable' });
     }
 
+    if (!response.ok) discardBody(response);
     const resetSeconds = Number.parseInt(response.headers.get('ratelimit-reset') ?? '', 10);
     if (response.status === 429) {
       const retryAfterMs = Number.isFinite(resetSeconds) && resetSeconds > 0 ? resetSeconds * 1000 : 120000;
@@ -450,7 +464,8 @@ export function createRequestHandler({ service, clientToken, clientLimiter, glob
       return;
     }
 
-    const forwarded = trustProxy ? String(request.headers['x-forwarded-for'] ?? '').split(',')[0].trim() : '';
+    // Only the last hop is written by our own proxy. Earlier ones can be made up by the client.
+    const forwarded = trustProxy ? String(request.headers['x-forwarded-for'] ?? '').split(',').at(-1).trim() : '';
     const clientIp = forwarded || request.socket.remoteAddress || 'unknown';
     const clientLimit = clientLimiter.take(clientIp);
     // Requests already rejected for one client must not exhaust everyone else's budget.
@@ -484,8 +499,10 @@ export function createRequestHandler({ service, clientToken, clientLimiter, glob
 export async function startServer() {
   const apiKey = String(process.env.HYPIXEL_API_KEY ?? '').trim();
   const clientToken = String(process.env.PUBLIC_HELPERS_TOKEN ?? '').trim();
-  if (!apiKey) throw new Error('HYPIXEL_API_KEY is required');
-  if (clientToken.length < 24) throw new Error('PUBLIC_HELPERS_TOKEN must be at least 24 characters');
+  if (!apiKey || isPlaceholder(apiKey)) throw new Error('HYPIXEL_API_KEY is required');
+  if (clientToken.length < 24 || isPlaceholder(clientToken)) {
+    throw new Error('PUBLIC_HELPERS_TOKEN must be your own random token of at least 24 characters');
+  }
 
   const port = envInteger('PORT', 8080, 1, 65535);
   const host = String(process.env.HOST ?? '127.0.0.1');

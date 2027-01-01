@@ -19,10 +19,14 @@ TagEssentials includes or uses the following third party components:
   create `TagEssentialsMod/OrnitheMappings.generated.h` for One Client. It is
   dedicated to the public domain under CC0 1.0; see
   `third_party/ornithe/LICENSE.txt`.
+* `TagEssentialsMod/CheatBreakerMappings.generated.h` and
+  `tools/cheatbreaker-matcher/builds/` list names found by comparing a
+  CheatBreaker client with vanilla Minecraft. No CheatBreaker code or files are
+  included.
 
-Minecraft, Microsoft, Hypixel, Badlion, Lunar Client, One Client, and Polyfrost
-names and marks belong to their respective owners. Their inclusion describes
-compatibility only and does not imply endorsement.
+Minecraft, Microsoft, Hypixel, Badlion, Lunar Client, One Client, Polyfrost,
+and CheatBreaker names and marks belong to their respective owners. Their
+inclusion describes compatibility only and does not imply endorsement.
 
 The TagEssentials icon and original UI/theme artwork under `assets/` are owned
 by the project author and distributed under the repository's MIT License.

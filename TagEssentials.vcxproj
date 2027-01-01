@@ -62,7 +62,7 @@
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
     </ClCompile>
     <ResourceCompile>
-      <PreprocessorDefinitions>EMBEDDED_DLL_PATH="$(ProjectDir)x64\Debug\TagEssentialsMod.dll";EMBEDDED_RUNTIME_BUNDLE="$(ProjectDir)build\mutedVoiceRuntime.bundle";EMBEDDED_RUNTIME_VERSION="$(ProjectDir)build\mutedVoiceRuntime.version";EMBEDDED_PUBLIC_HELPERS="$(ProjectDir)build\public_helpers_server.txt";%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)x64\Debug;$(ProjectDir)build;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -81,7 +81,7 @@
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
     </ClCompile>
     <ResourceCompile>
-      <PreprocessorDefinitions>EMBEDDED_DLL_PATH="$(ProjectDir)x64\Release\TagEssentialsMod.dll";EMBEDDED_RUNTIME_BUNDLE="$(ProjectDir)build\mutedVoiceRuntime.bundle";EMBEDDED_RUNTIME_VERSION="$(ProjectDir)build\mutedVoiceRuntime.version";EMBEDDED_PUBLIC_HELPERS="$(ProjectDir)build\public_helpers_server.txt";%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)x64\Release;$(ProjectDir)build;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
