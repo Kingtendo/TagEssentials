@@ -1,7 +1,8 @@
 TAGESSENTIALS : WINDOWS X64
 ==========================
 
-1. Start Badlion Client, Lunar Client or One Client with Minecraft 1.8.9 (64 bit).
+1. Start Badlion Client, Lunar Client, One Client or CheatBreaker with Minecraft
+   1.8.9 (64 bit).
 2. Run TagEssentials.exe. Windows may ask for administrator permission.
 
 The injected module and the optional muted voice runtime are embedded in this
@@ -33,8 +34,10 @@ source yourself from the official GitHub repository:
     https://github.com/Kingtendo/TagEssentials
 
 Client updates can break runtime mappings. This build targets Minecraft 1.8.9
-on current Badlion, Lunar and One Client builds. Use at your own risk and follow the rules
-of every server and client you use. TagEssentials is not affiliated with Mojang,
-Microsoft, Hypixel, Badlion, Lunar Client, or Polyfrost.
+on current Badlion, Lunar and One Client builds. CheatBreaker uses
+its own names, so only builds TagEssentials knows will work; it says so when the
+running one is not supported. Use at your own risk and follow the rules of every
+server and client you use. TagEssentials is not affiliated with Mojang,
+Microsoft, Hypixel, Badlion, Lunar Client, Polyfrost, or CheatBreaker.
 
 Press End or close the TagEssentials window to unload the injected module.

@@ -31,7 +31,7 @@ public:
         DWORD pid = FindMinecraftProcess(unsupportedJava);
         if (!pid) {
             std::wstring message =
-                L"Supported Badlion, Lunar Client or One Client 1.8.9 javaw.exe not running!";
+                L"Supported Badlion, Lunar Client, One Client or CheatBreaker 1.8.9 javaw.exe not running!";
             if (!unsupportedJava.empty()) {
                 message += L"\n\nJava is running, but not from a supported client:" + unsupportedJava;
             }
@@ -685,6 +685,9 @@ private:
         if (lowerPath.find(L"badlion client") != std::wstring::npos) return 800;
         // One Client (Polyfrost) runs its own Java runtime under %APPDATA%.
         if (lowerPath.find(L"\\polyfrost\\oneclient\\") != std::wstring::npos) return 900;
+        // CheatBreaker also brings its own Java runtime under %APPDATA%, in "jre"
+        // before launcher 2026.12 and in "jres" since.
+        if (lowerPath.find(L"\\cheatbreaker\\jre") != std::wstring::npos) return 950;
         if (lowerPath.find(L"\\program files\\java\\") != std::wstring::npos) return -100;
         if (lowerPath.find(L"\\javaw.exe") != std::wstring::npos) return 10;
         return 0;
