@@ -29,6 +29,8 @@ through the [PrimeTag Discord](https://discord.gg/primetag).
 * Snaplook support on Badlion, One Client and CheatBreaker (Lunar already
   provides its own implementation).
 * TNT Tag visual options such as wheat stage and beacon beam overrides.
+* Optional Real Ping overlay: the delay you feel on your own hits, measured from
+  sending an attack until the server's hurt status comes back.
 * Optional wins labels in nametags and the tab list through the privacy limited
   Public Helpers backend, with confirmed nicked players shown as `[NICKED]`.
 * Optional Mineflayer based muted voice helper with Microsoft authentication.
