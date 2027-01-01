@@ -15,6 +15,7 @@
 #include <propkey.h>
 #include <propvarutil.h>
 #include <gdiplus.h>
+#include <dwmapi.h>
 #include <MinHook.h>
 #include <string>
 #include <fstream>
@@ -34,6 +35,7 @@
 #include <vector>
 #include <deque>
 #include "LunarMappings.generated.h"
+#include "RealPingHelperClass.h"
 #include "OrnitheMappings.generated.h"
 #include "resource.h"
 
@@ -44,6 +46,7 @@
 #pragma comment(lib, "Ws2_32.lib")
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "dwmapi.lib")
 
 #ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2
 #define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 0x00000800
@@ -517,6 +520,22 @@ bool g_guiPublicWinsSpaceBetweenUsername = false;
 bool g_guiExtrasForceWheatStage1 = false;
 bool g_guiExtrasHideBeaconBeams = false;
 bool g_guiExtrasDisableTagScoreboard = false;
+bool g_guiExtrasRealPing = false;
+// Real Ping stats copied from the Java helper: median, average, last, min, max (ms, -1 = none) and hit count.
+// Same order as TntTagRealPingV3.STAT_*; AGE is seconds since the last reading.
+enum RealPingStat { REAL_PING_MEDIAN = 0, REAL_PING_AVERAGE, REAL_PING_LAST, REAL_PING_MIN, REAL_PING_MAX, REAL_PING_COUNT, REAL_PING_AGE, REAL_PING_STAT_COUNT };
+volatile LONG g_realPingStats[REAL_PING_STAT_COUNT] = { -1, -1, -1, -1, -1, 0, -1 };
+const LONG kRealPingStaleSeconds = 30;
+// Real Ping display options (Extras card).
+enum RealPingColour { REAL_PING_COLOUR_WHITE = 0, REAL_PING_COLOUR_AQUA, REAL_PING_COLOUR_GOLD, REAL_PING_COLOUR_BY_PING, REAL_PING_COLOUR_OPTION_COUNT };
+enum RealPingSize { REAL_PING_SIZE_SMALL = 0, REAL_PING_SIZE_MEDIUM, REAL_PING_SIZE_LARGE, REAL_PING_SIZE_OPTION_COUNT };
+int g_guiRealPingShow = REAL_PING_MEDIAN;          // which stat is the big number: median, average or last
+int g_guiRealPingColour = REAL_PING_COLOUR_WHITE;
+int g_guiRealPingSize = REAL_PING_SIZE_SMALL;
+bool g_guiRealPingDetails = false;                 // second line: avg / min / max
+bool g_guiRealPingBackground = false;
+float g_realPingXPct = 0.005f;                     // top-left corner of the readout, as a share of the window
+float g_realPingYPct = 0.01f;
 bool g_guiExtrasMutedVoice = false;
 bool g_guiExtrasMutedVoiceHideMuteReminder = false;
 std::string g_guiMutedVoicePartyOwner;
@@ -741,6 +760,31 @@ void SetPerspectiveModuleEnabled(bool enabled) {
     g_guiSnaplookEnabled = enabled;
 }
 
+// DebugLog used to open the file, write, flush to disk and close it for every
+// line, and it runs on the render thread. It now keeps one append handle open
+// and lets the OS cache the writes (they still reach the file if the game
+// crashes, since that cache belongs to the OS, not the process). The handle is
+// reopened every few seconds so a deleted or reset log file is picked up
+// again, and closed for good at unload, after which lines open the file each.
+HANDLE g_debugLogFile = INVALID_HANDLE_VALUE;
+ULONGLONG g_debugLogFileOpenedMs = 0;
+bool g_debugLogKeepOpen = true;
+constexpr ULONGLONG kDebugLogReopenIntervalMs = 5000;
+
+void CloseDebugLogFileLocked() {
+    if (g_debugLogFile != INVALID_HANDLE_VALUE) CloseHandle(g_debugLogFile);
+    g_debugLogFile = INVALID_HANDLE_VALUE;
+    g_debugLogFileOpenedMs = 0;
+}
+
+// Called at unload, before the DLL's code is released.
+void CloseDebugLogFileForUnload() {
+    AcquireSRWLockExclusive(&g_debugLogLock);
+    g_debugLogKeepOpen = false;
+    CloseDebugLogFileLocked();
+    ReleaseSRWLockExclusive(&g_debugLogLock);
+}
+
 void DebugLog(const char* fmt, ...) {
     AcquireSRWLockExclusive(&g_debugLogLock);
 
@@ -753,14 +797,26 @@ void DebugLog(const char* fmt, ...) {
         snprintf(g_debugLogPath, sizeof(g_debugLogPath), "%s\\TagEssentials.log", tempPath);
     }
 
-    HANDLE file = CreateFileA(
-        g_debugLogPath,
-        FILE_APPEND_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
+    ULONGLONG nowMs = GetTickCount64();
+    if (g_debugLogFile != INVALID_HANDLE_VALUE &&
+        nowMs - g_debugLogFileOpenedMs >= kDebugLogReopenIntervalMs) {
+        CloseDebugLogFileLocked();
+    }
+    HANDLE file = g_debugLogFile;
+    if (file == INVALID_HANDLE_VALUE) {
+        file = CreateFileA(
+            g_debugLogPath,
+            FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (file != INVALID_HANDLE_VALUE && g_debugLogKeepOpen) {
+            g_debugLogFile = file;
+            g_debugLogFileOpenedMs = nowMs;
+        }
+    }
 
     if (file != INVALID_HANDLE_VALUE) {
         char buffer[2048] = {};
@@ -794,8 +850,7 @@ void DebugLog(const char* fmt, ...) {
 
         DWORD written = 0;
         WriteFile(file, buffer, (DWORD)total, &written, nullptr);
-        FlushFileBuffers(file);
-        CloseHandle(file);
+        if (file != g_debugLogFile) CloseHandle(file);
     }
 
     ReleaseSRWLockExclusive(&g_debugLogLock);
@@ -823,6 +878,7 @@ void ResetDebugLogFile() {
         snprintf(g_debugLogPath, sizeof(g_debugLogPath), "%s\\TagEssentials.log", tempPath);
     }
 
+    CloseDebugLogFileLocked();
     HANDLE file = CreateFileA(
         g_debugLogPath,
         GENERIC_WRITE,
@@ -1266,6 +1322,18 @@ volatile LONG g_publicWinsRenderedNameDispatchCount = 0;
 volatile LONG g_lunarNametagTimerDispatchCount = 0;
 volatile LONG g_lunarAdventureNametagDispatchCount = 0;
 volatile LONG g_publicWinsDecorationCount = 0;
+
+// The nametag, tab and scoreboard hooks run per player per frame on Lunar and
+// One Client, and their counters only decide whether to log (every log check is
+// <= 40). Stop the locked increment once a counter is past that, which also
+// keeps it from wrapping negative and logging again after ~2^31 calls.
+// Resetting a counter to 0 turns its logging back on.
+constexpr LONG kHookDispatchLogCap = 1000;
+inline LONG NextHookDispatchNumber(volatile LONG* counter) {
+    LONG current = *counter;
+    if (current >= kHookDispatchLogCap) return current;
+    return InterlockedIncrement(counter);
+}
 volatile LONG g_publicWinsFetchLogCount = 0;
 std::string g_publicWinsServerUrl;
 std::string g_publicWinsClientToken;
@@ -1600,11 +1668,24 @@ bool PopPublicWinsRequest(PublicWinsLookupRequest& request) {
     return true;
 }
 
+// Saving rewrites the whole cache file and copies the cache under the lock the
+// nametag and tab hooks take every frame. Joining a lobby queues a lookup per
+// player, so the worker saves once the queue drains (or every few seconds
+// through a long burst) instead of after every fetch, and again on stop.
+constexpr ULONGLONG kPublicWinsCacheSaveIntervalMs = 5000;
+
 DWORD WINAPI PublicWinsWorkerThread(LPVOID) {
     InterlockedExchange(&g_publicWinsWorkerRunning, 1);
+    bool cacheDirty = false;
+    ULONGLONG lastCacheSaveMs = GetTickCount64();
     while (g_publicWinsStopEvent && WaitForSingleObject(g_publicWinsStopEvent, 0) == WAIT_TIMEOUT) {
         PublicWinsLookupRequest lookup;
         if (!PopPublicWinsRequest(lookup)) {
+            if (cacheDirty) {
+                SavePublicWinsCache();
+                cacheDirty = false;
+                lastCacheSaveMs = GetTickCount64();
+            }
             if (g_publicWinsQueueEvent) WaitForSingleObject(g_publicWinsQueueEvent, 1000);
             continue;
         }
@@ -1648,7 +1729,14 @@ DWORD WINAPI PublicWinsWorkerThread(LPVOID) {
             }
         }
         if (result == PUBLIC_WINS_FETCH_FORBIDDEN) InterlockedExchange(&g_publicWinsForbidden, 1);
-        if (persist) SavePublicWinsCache();
+        if (persist) {
+            cacheDirty = true;
+            if (nowTickMs - lastCacheSaveMs >= kPublicWinsCacheSaveIntervalMs) {
+                SavePublicWinsCache();
+                cacheDirty = false;
+                lastCacheSaveMs = nowTickMs;
+            }
+        }
         if ((result == PUBLIC_WINS_FETCH_AVAILABLE || result == PUBLIC_WINS_FETCH_UNAVAILABLE) &&
             InterlockedIncrement(&g_publicWinsFetchLogCount) <= 5) {
             DebugLog("Public wins fetch result player=%s available=%d nicked=%d wins=%llu status=%lu",
@@ -1664,6 +1752,7 @@ DWORD WINAPI PublicWinsWorkerThread(LPVOID) {
                 result == PUBLIC_WINS_FETCH_FORBIDDEN ? " forbidden" : "");
         }
     }
+    if (cacheDirty) SavePublicWinsCache();
     InterlockedExchange(&g_publicWinsWorkerRunning, 0);
     return 0;
 }
@@ -2982,6 +3071,13 @@ void SaveToolSettings() {
     f << "extras_force_wheat_stage1 " << (g_guiExtrasForceWheatStage1 ? 1 : 0) << "\n";
     f << "extras_hide_beacon_beams " << (g_guiExtrasHideBeaconBeams ? 1 : 0) << "\n";
     f << "extras_disable_tag_scoreboard " << (g_guiExtrasDisableTagScoreboard ? 1 : 0) << "\n";
+    f << "extras_real_ping " << (g_guiExtrasRealPing ? 1 : 0) << "\n";
+    f << "real_ping_show " << g_guiRealPingShow << "\n";
+    f << "real_ping_colour " << g_guiRealPingColour << "\n";
+    f << "real_ping_size " << g_guiRealPingSize << "\n";
+    f << "real_ping_details " << (g_guiRealPingDetails ? 1 : 0) << "\n";
+    f << "real_ping_background " << (g_guiRealPingBackground ? 1 : 0) << "\n";
+    f << "real_ping_position " << g_realPingXPct << " " << g_realPingYPct << "\n";
     f << "extras_muted_voice " << (g_guiExtrasMutedVoice ? 1 : 0) << "\n";
     f << "extras_muted_voice_hide_mute_reminder " << (g_guiExtrasMutedVoiceHideMuteReminder ? 1 : 0) << "\n";
     f << "extras_muted_voice_party_owner " << (g_guiMutedVoicePartyOwner.empty() ? "-" : g_guiMutedVoicePartyOwner) << "\n";
@@ -3118,6 +3214,37 @@ void LoadToolSettings() {
         else if (key == "extras_disable_tag_scoreboard") {
             int value = 0;
             if (f >> value) g_guiExtrasDisableTagScoreboard = value != 0;
+        }
+        else if (key == "extras_real_ping") {
+            int value = 0;
+            if (f >> value) g_guiExtrasRealPing = value != 0;
+        }
+        else if (key == "real_ping_show") {
+            int value = REAL_PING_MEDIAN;
+            if (f >> value && value >= REAL_PING_MEDIAN && value <= REAL_PING_LAST) g_guiRealPingShow = value;
+        }
+        else if (key == "real_ping_colour") {
+            int value = REAL_PING_COLOUR_WHITE;
+            if (f >> value && value >= 0 && value < REAL_PING_COLOUR_OPTION_COUNT) g_guiRealPingColour = value;
+        }
+        else if (key == "real_ping_size") {
+            int value = REAL_PING_SIZE_SMALL;
+            if (f >> value && value >= 0 && value < REAL_PING_SIZE_OPTION_COUNT) g_guiRealPingSize = value;
+        }
+        else if (key == "real_ping_details") {
+            int value = 0;
+            if (f >> value) g_guiRealPingDetails = value != 0;
+        }
+        else if (key == "real_ping_background") {
+            int value = 0;
+            if (f >> value) g_guiRealPingBackground = value != 0;
+        }
+        else if (key == "real_ping_position") {
+            float px = 0.0f, py = 0.0f;
+            if (f >> px >> py) {
+                g_realPingXPct = ClampFloat(px, 0.0f, 1.0f);
+                g_realPingYPct = ClampFloat(py, 0.0f, 1.0f);
+            }
         }
         else if (key == "extras_muted_voice") {
             int value = 0;
@@ -5936,12 +6063,14 @@ std::vector<std::string> GetScoreboardTeamEntries(jobject team) {
         return entries;
     }
 
+    // Team members come from a Java set, so they are already unique; the
+    // caller dedupes the composed lines it builds from them anyway.
     jsize count = g_env->GetArrayLength(memberArray);
+    entries.reserve((size_t)(count > 0 ? count : 0));
     for (jsize i = 0; i < count; ++i) {
         jstring entryString = (jstring)g_env->GetObjectArrayElement(memberArray, i);
-        std::string entry = JStringToUtf8(entryString);
+        entries.push_back(JStringToUtf8(entryString));
         if (entryString) g_env->DeleteLocalRef(entryString);
-        AppendUniqueString(entries, entry);
     }
     g_env->DeleteLocalRef(memberArray);
     return entries;
@@ -6273,6 +6402,9 @@ void ApplyDefaultScoreboardTimerEdit(
         editedLine = true;
 
         g_env->DeleteLocalRef(team);
+        // Only one line is edited, and every later team was only read and
+        // skipped, so stop here instead of reading the rest of the teams.
+        break;
     }
 
     g_env->DeleteLocalRef(arr);
@@ -6509,30 +6641,55 @@ std::string ReadExplosionTimer(
         std::vector<std::string> sidebarLines = GetSidebarScoreboardLines();
         for (const std::string& line : sidebarLines) observeLine(line);
 
-        jobjectArray arr = GetScoreboardTeamArray();
-        if (arr) {
-            jsize len = g_env->GetArrayLength(arr);
-            for (jsize i = 0; i < len; i++) {
-                jobject team = g_env->GetObjectArrayElement(arr, i);
-                if (!team) continue;
-                jstring teamNameStr = (jstring)g_env->GetObjectField(team, g_scoreboardJNI.fTeamName);
-                std::string teamName = JStringToUtf8(teamNameStr);
-                if (teamNameStr) g_env->DeleteLocalRef(teamNameStr);
+        // The team walk reads every team over JNI (Hypixel has one per player)
+        // and this runs every 5 ms. Once the sidebar has supplied the timer
+        // line, team lines can only add game markers, which change rarely and
+        // have a grace period, so replay the last walk's lines and walk again
+        // every kTeamWalkRefreshMs. With no timer line in the sidebar (Void
+        // Tag puts it in raw score entries) every pass still walks the teams,
+        // so the timer is never read late.
+        constexpr ULONGLONG kTeamWalkRefreshMs = 250;
+        static std::vector<std::string> s_lastTeamWalkLines;
+        static ULONGLONG s_lastTeamWalkMs = 0;
+        static bool s_lastTeamWalkHadTeams = false;
+        const ULONGLONG teamWalkNowMs = GetTickCount64();
+        bool hadTeamArray = false;
+        if (!timerLine.empty() && s_lastTeamWalkMs != 0 &&
+            teamWalkNowMs - s_lastTeamWalkMs < kTeamWalkRefreshMs) {
+            for (const std::string& line : s_lastTeamWalkLines) observeLine(line);
+            hadTeamArray = s_lastTeamWalkHadTeams;
+        }
+        else {
+            s_lastTeamWalkLines.clear();
+            jobjectArray arr = GetScoreboardTeamArray();
+            hadTeamArray = arr != nullptr;
+            if (arr) {
+                jsize len = g_env->GetArrayLength(arr);
+                for (jsize i = 0; i < len; i++) {
+                    jobject team = g_env->GetObjectArrayElement(arr, i);
+                    if (!team) continue;
+                    jstring teamNameStr = (jstring)g_env->GetObjectField(team, g_scoreboardJNI.fTeamName);
+                    std::string teamName = JStringToUtf8(teamNameStr);
+                    if (teamNameStr) g_env->DeleteLocalRef(teamNameStr);
 
-                jstring prefixStr = (jstring)g_env->GetObjectField(team, g_scoreboardJNI.fTeamE);
-                std::string prefix = JStringToUtf8(prefixStr);
-                if (prefixStr) g_env->DeleteLocalRef(prefixStr);
-                jstring suffixStr = (jstring)g_env->GetObjectField(team, g_scoreboardJNI.fTeamF);
-                std::string suffix = JStringToUtf8(suffixStr);
-                if (suffixStr) g_env->DeleteLocalRef(suffixStr);
+                    jstring prefixStr = (jstring)g_env->GetObjectField(team, g_scoreboardJNI.fTeamE);
+                    std::string prefix = JStringToUtf8(prefixStr);
+                    if (prefixStr) g_env->DeleteLocalRef(prefixStr);
+                    jstring suffixStr = (jstring)g_env->GetObjectField(team, g_scoreboardJNI.fTeamF);
+                    std::string suffix = JStringToUtf8(suffixStr);
+                    if (suffixStr) g_env->DeleteLocalRef(suffixStr);
 
-                for (const std::string& line :
-                    GetReadableScoreboardLineCandidates(team, teamName, prefix, suffix)) {
-                    observeLine(line);
+                    for (std::string& line :
+                        GetReadableScoreboardLineCandidates(team, teamName, prefix, suffix)) {
+                        observeLine(line);
+                        s_lastTeamWalkLines.push_back(std::move(line));
+                    }
+                    g_env->DeleteLocalRef(team);
                 }
-                g_env->DeleteLocalRef(team);
+                g_env->DeleteLocalRef(arr);
             }
-            g_env->DeleteLocalRef(arr);
+            s_lastTeamWalkMs = teamWalkNowMs;
+            s_lastTeamWalkHadTeams = hadTeamArray;
         }
 
         bool foundHypixelMarker = foundHypixelTitle || foundExactGameMarker || foundTntMarker ||
@@ -6550,7 +6707,7 @@ std::string ReadExplosionTimer(
             DebugLog("Timer scoreboard snapshot title=%s lines=%u teamsFallback=%d",
                 titleSignature.c_str(),
                 (unsigned int)sidebarLines.size(),
-                arr ? 1 : 0);
+                hadTeamArray ? 1 : 0);
             size_t loggedLineCount = (std::min)(sidebarLines.size(), (size_t)32);
             for (size_t i = 0; i < loggedLineCount; ++i) {
                 std::string cleanLine = TrimAscii(StripMinecraftFormattingCodes(sidebarLines[i]));
@@ -7841,6 +7998,17 @@ bool SnapshotContainsChatAlertLine(const std::vector<ChatAlertLine>& snapshot, c
 }
 
 void PollSpeedSlownessChatAlerts(bool allowAlerts) {
+    // With alerts off every new line is ignored, so don't read the whole chat
+    // history over JNI every 75 ms. Turning alerts back on primes a fresh
+    // snapshot first, so lines already in chat don't fire then.
+    if (!allowAlerts) {
+        if (g_chatAlertSnapshotPrimed || !g_chatAlertSnapshot.empty()) {
+            g_chatAlertSnapshot.clear();
+            g_chatAlertSnapshotPrimed = false;
+        }
+        return;
+    }
+
     ULONGLONG now = GetTickCount64();
     if (g_lastChatAlertPollMs != 0 && (now - g_lastChatAlertPollMs) < kChatAlertPollIntervalMs) return;
     g_lastChatAlertPollMs = now;
@@ -9474,8 +9642,6 @@ jmethodID g_publicWinsEntityGetName = nullptr;
 jmethodID g_publicWinsEntityGetDisplayName = nullptr;
 jmethodID g_publicWinsChatComponentGetFormattedText = nullptr;
 jmethodID g_lunarAdventureGetDisplayNameComponent = nullptr;
-jmethodID g_lunarAdventureTextContentGet = nullptr;
-jmethodID g_lunarAdventureTextContentSet = nullptr;
 jmethodID g_lunarAdventureComponentTextColored = nullptr;
 jmethodID g_lunarAdventureTextColorFromRgb = nullptr;
 jmethodID g_lunarAdventureComponentAppend = nullptr;
@@ -10204,6 +10370,19 @@ bool EnsureBadlionCachedFormattedNameField(jobject player) {
 
 bool SetBadlionCachedFormattedName(jobject player, const std::string& value) {
     if (!EnsureBadlionCachedFormattedNameField(player)) return false;
+    // Runs for every player every 100 ms. Leave the field alone when it
+    // already holds this text instead of swapping in a new String each time.
+    jstring currentName = (jstring)g_env->GetObjectField(
+        player, g_badlionEntityCachedFormattedName);
+    if (g_env->ExceptionCheck()) {
+        g_env->ExceptionClear();
+        if (currentName) g_env->DeleteLocalRef(currentName);
+        currentName = nullptr;
+    }
+    const bool alreadySet = currentName && JStringToUtf8(g_env, currentName) == value;
+    if (currentName) g_env->DeleteLocalRef(currentName);
+    if (alreadySet) return true;
+
     jstring formattedName = g_env->NewStringUTF(value.c_str());
     if (!formattedName || g_env->ExceptionCheck()) {
         if (g_env->ExceptionCheck()) g_env->ExceptionClear();
@@ -10963,7 +11142,7 @@ jstring MakePatchedDisplayString(JNIEnv* env, jstring original, const std::strin
 
 jstring JNICALL NameTagHookDispatch(JNIEnv* env, jclass, jobject player, jstring displayName) {
     if (!env || !displayName) return displayName;
-    LONG dispatchNumber = InterlockedIncrement(&g_publicWinsNameTagDispatchCount);
+    LONG dispatchNumber = NextHookDispatchNumber(&g_publicWinsNameTagDispatchCount);
     bool publicWinsEnabled = InterlockedCompareExchange(&g_publicWinsRuntimeEnabled, 0, 0) != 0 &&
         InterlockedCompareExchange(&g_hypixelTntTagGameActive, 0, 0) != 0;
     if (!publicWinsEnabled) {
@@ -11001,7 +11180,6 @@ jstring JNICALL NameTagHookDispatch(JNIEnv* env, jclass, jobject player, jstring
     }
 
     bool changed = result != currentName;
-    if (changed) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 5 || (changed && dispatchNumber <= 20)) {
         DebugLog("Public wins nametag dispatch=%ld player=%s cacheHit=%d changed=%d displayLength=%u",
             dispatchNumber, identity.name.c_str(), publicCacheHit ? 1 : 0, changed ? 1 : 0,
@@ -11012,7 +11190,7 @@ jstring JNICALL NameTagHookDispatch(JNIEnv* env, jclass, jobject player, jstring
 
 jstring JNICALL PublicWinsTabNameHookDispatch(JNIEnv* env, jclass, jobject networkInfo) {
     if (!env || !networkInfo) return nullptr;
-    LONG dispatchNumber = InterlockedIncrement(&g_publicWinsTabDispatchCount);
+    LONG dispatchNumber = NextHookDispatchNumber(&g_publicWinsTabDispatchCount);
     PlayerIdentity identity = GetNetworkInfoIdentityForHook(env, networkInfo);
     if (identity.name.empty()) {
         if (dispatchNumber <= 5) DebugLog("Public wins tab dispatch=%ld emptyIdentity", dispatchNumber);
@@ -11044,7 +11222,6 @@ jstring JNICALL PublicWinsTabNameHookDispatch(JNIEnv* env, jclass, jobject netwo
     }
 
     bool changed = result != originalResult;
-    if (changed) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 5 || (changed && dispatchNumber <= 20)) {
         DebugLog("Public wins tab dispatch=%ld player=%s uuidLength=%u cacheHit=%d timer=%d changed=%d displayLength=%u",
             dispatchNumber, identity.name.c_str(), (unsigned int)identity.uuid.size(),
@@ -11056,7 +11233,7 @@ jstring JNICALL PublicWinsTabNameHookDispatch(JNIEnv* env, jclass, jobject netwo
 
 jstring JNICALL PublicWinsApiTabTextHookDispatch(JNIEnv* env, jclass, jstring displayText) {
     if (!env || !displayText) return displayText;
-    LONG dispatchNumber = InterlockedIncrement(&g_publicWinsApiTabDispatchCount);
+    LONG dispatchNumber = NextHookDispatchNumber(&g_publicWinsApiTabDispatchCount);
     std::string currentText = JStringToUtf8(env, displayText);
     if (currentText.empty() ||
         InterlockedCompareExchange(&g_publicWinsRuntimeEnabled, 0, 0) == 0 ||
@@ -11071,7 +11248,6 @@ jstring JNICALL PublicWinsApiTabTextHookDispatch(JNIEnv* env, jclass, jstring di
     bool matchedPlayer = false;
     std::string result = DecorateApiTabTextWithPublicWins(currentText, matchedPlayer);
     bool changed = result != currentText;
-    if (changed) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 10 || (changed && dispatchNumber <= 40)) {
         DebugLog("Public wins API tab dispatch=%ld matched=%d changed=%d textLength=%u",
             dispatchNumber, matchedPlayer ? 1 : 0, changed ? 1 : 0,
@@ -11086,7 +11262,7 @@ jstring JNICALL PublicWinsScoreFormatHookDispatch(
     jobject team,
     jstring playerNameString) {
     if (!env || !playerNameString) return playerNameString;
-    LONG dispatchNumber = InterlockedIncrement(&g_publicWinsScoreFormatDispatchCount);
+    LONG dispatchNumber = NextHookDispatchNumber(&g_publicWinsScoreFormatDispatchCount);
 
     jmethodID formatMethod = nullptr;
     {
@@ -11119,6 +11295,18 @@ jstring JNICALL PublicWinsScoreFormatHookDispatch(
         }
     }
 
+    // Outside a Hypixel TNT Tag game, or with wins off, the name lookup below
+    // always returns NONE and the formatted name goes back unchanged. Skip the
+    // two string conversions and the lookup for every scoreboard row then.
+    if (InterlockedCompareExchange(&g_publicWinsRuntimeEnabled, 0, 0) == 0 ||
+        InterlockedCompareExchange(&g_hypixelTntTagGameActive, 0, 0) == 0) {
+        if (dispatchNumber <= 10) {
+            DebugLog("Public wins scoreboard dispatch=%ld inactive team=%d",
+                dispatchNumber, team ? 1 : 0);
+        }
+        return formattedName;
+    }
+
     std::string playerName = JStringToUtf8(env, playerNameString);
     std::string formatted = JStringToUtf8(env, formattedName);
     unsigned long long wins = 0;
@@ -11128,7 +11316,6 @@ jstring JNICALL PublicWinsScoreFormatHookDispatch(
     std::string result = DecorateNameWithPublicResult(
         formatted, playerName, cachedResult, wins);
     bool changed = result != formatted;
-    if (changed) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 10 || (changed && dispatchNumber <= 40)) {
         DebugLog("Public wins scoreboard dispatch=%ld player=%s cacheHit=%d changed=%d team=%d",
             dispatchNumber,
@@ -11151,7 +11338,7 @@ jstring JNICALL PublicWinsScoreFormatHookDispatch(
 
 jstring JNICALL PublicWinsRenderedNameHookDispatch(JNIEnv* env, jclass, jobject player) {
     if (!env || !player) return nullptr;
-    LONG dispatchNumber = InterlockedIncrement(&g_publicWinsRenderedNameDispatchCount);
+    LONG dispatchNumber = NextHookDispatchNumber(&g_publicWinsRenderedNameDispatchCount);
 
     jmethodID getNameMethod = nullptr;
     jmethodID getDisplayNameMethod = nullptr;
@@ -11194,8 +11381,6 @@ jstring JNICALL PublicWinsRenderedNameHookDispatch(JNIEnv* env, jclass, jobject 
         if (playerNameString) env->DeleteLocalRef(playerNameString);
         return nullptr;
     }
-    std::string playerName = JStringToUtf8(env, playerNameString);
-
     jobject displayName = env->CallObjectMethod(player, getDisplayNameMethod);
     if (!displayName || env->ExceptionCheck()) {
         env->ExceptionClear();
@@ -11209,7 +11394,17 @@ jstring JNICALL PublicWinsRenderedNameHookDispatch(JNIEnv* env, jclass, jobject 
         if (formattedName) env->DeleteLocalRef(formattedName);
         return playerNameString;
     }
+
+    // With wins inactive the lookup below always misses, so hand back the
+    // formatted name without converting either string.
+    const bool winsActive = InterlockedCompareExchange(&g_publicWinsRuntimeEnabled, 0, 0) != 0 &&
+        InterlockedCompareExchange(&g_hypixelTntTagGameActive, 0, 0) != 0;
+    std::string playerName = winsActive ? JStringToUtf8(env, playerNameString) : std::string();
     env->DeleteLocalRef(playerNameString);
+    if (!winsActive) {
+        if (dispatchNumber <= 10) DebugLog("Public wins rendered-name dispatch=%ld inactive", dispatchNumber);
+        return formattedName;
+    }
 
     std::string formatted = JStringToUtf8(env, formattedName);
     unsigned long long wins = 0;
@@ -11219,7 +11414,6 @@ jstring JNICALL PublicWinsRenderedNameHookDispatch(JNIEnv* env, jclass, jobject 
     std::string result = DecorateNameWithPublicResult(
         formatted, playerName, cachedResult, wins);
     bool changed = result != formatted;
-    if (changed) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 10 || (changed && dispatchNumber <= 40)) {
         DebugLog("Public wins rendered-name dispatch=%ld player=%s cacheHit=%d changed=%d",
             dispatchNumber,
@@ -11241,7 +11435,7 @@ jstring JNICALL PublicWinsRenderedNameHookDispatch(JNIEnv* env, jclass, jobject 
 
 jstring JNICALL PublicWinsRenderedComponentHookDispatch(JNIEnv* env, jclass, jobject component) {
     if (!env || !component) return nullptr;
-    LONG dispatchNumber = InterlockedIncrement(&g_publicWinsRenderedNameDispatchCount);
+    LONG dispatchNumber = NextHookDispatchNumber(&g_publicWinsRenderedNameDispatchCount);
 
     jmethodID getFormattedTextMethod = nullptr;
     {
@@ -11265,11 +11459,15 @@ jstring JNICALL PublicWinsRenderedComponentHookDispatch(JNIEnv* env, jclass, job
         if (formattedName) env->DeleteLocalRef(formattedName);
         return nullptr;
     }
+    if (InterlockedCompareExchange(&g_publicWinsRuntimeEnabled, 0, 0) == 0 ||
+        InterlockedCompareExchange(&g_hypixelTntTagGameActive, 0, 0) == 0) {
+        if (dispatchNumber <= 10) DebugLog("Public wins rendered-component dispatch=%ld inactive", dispatchNumber);
+        return formattedName;
+    }
     std::string formatted = JStringToUtf8(env, formattedName);
     bool matchedPlayer = false;
     std::string result = DecorateApiTabTextWithPublicWins(formatted, matchedPlayer);
     bool changed = result != formatted;
-    if (changed) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 10 || (changed && dispatchNumber <= 40)) {
         DebugLog("Public wins rendered-component dispatch=%ld matched=%d changed=%d",
             dispatchNumber,
@@ -11298,7 +11496,7 @@ jstring JNICALL LunarRenderedComponentHookDispatch(
     jobject entity,
     jobject component) {
     if (!env || !component) return nullptr;
-    LONG dispatchNumber = InterlockedIncrement(&g_publicWinsRenderedNameDispatchCount);
+    LONG dispatchNumber = NextHookDispatchNumber(&g_publicWinsRenderedNameDispatchCount);
 
     jmethodID getFormattedTextMethod = nullptr;
     {
@@ -11358,7 +11556,6 @@ jstring JNICALL LunarRenderedComponentHookDispatch(
             result = DecorateNameWithPublicResult(result, identity.name, cachedResult, wins);
         }
     }
-    if (result != formatted) InterlockedIncrement(&g_publicWinsDecorationCount);
     if (dispatchNumber <= 10) {
         DebugLog("Public wins rendered-component dispatch=%ld player=%s cacheHit=%d timer=%d",
             dispatchNumber, identity.name.c_str(), cacheHit ? 1 : 0, timerActive ? 1 : 0);
@@ -11367,7 +11564,7 @@ jstring JNICALL LunarRenderedComponentHookDispatch(
     if (timerActive) {
         const double remaining = GetDecimalSeconds();
         result = DecorateNameWithNametagTimer(result, identity.name, remaining);
-        const LONG timerDispatchNumber = InterlockedIncrement(&g_lunarNametagTimerDispatchCount);
+        const LONG timerDispatchNumber = NextHookDispatchNumber(&g_lunarNametagTimerDispatchCount);
         if (timerDispatchNumber <= 30) {
             DebugLog("Lunar nametag timer render dispatch=%ld remaining=%.3f", timerDispatchNumber, remaining);
         }
@@ -11583,44 +11780,32 @@ jobject JNICALL LunarAdventureNameHookDispatch(
     const bool timerActive = g_guiTimerNametagEnabled && g_timerActive &&
         !g_betweenRoundsTimerActive;
 
-    jmethodID contentGet = nullptr;
-    jmethodID contentSet = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_nameTagJniMutex);
-        if (!g_lunarAdventureTextContentGet || !g_lunarAdventureTextContentSet) {
-            jclass componentRuntimeClass = env->GetObjectClass(component);
-            if (componentRuntimeClass && !env->ExceptionCheck()) {
-                if (!g_lunarAdventureTextContentGet) {
-                    g_lunarAdventureTextContentGet = GetMethodIDCompat(env,
-                        componentRuntimeClass, "content", "()Ljava/lang/String;");
-                }
-                if (!g_lunarAdventureTextContentSet) {
-                    g_lunarAdventureTextContentSet = GetMethodIDCompat(env,
-                        componentRuntimeClass,
-                        "content",
-                        LunarAdventureDescriptor(env,
-                            "(Ljava/lang/String;)Lnet/kyori/adventure/text/TextComponent;").c_str());
-                }
-                env->DeleteLocalRef(componentRuntimeClass);
+    // The component text is only used by the log line below. Reading it ran a
+    // method lookup on every nametag every frame (and the unused content(String)
+    // lookup failed and retried each time), so it now runs only while logging,
+    // against this component's own class.
+    const LONG dispatchNumber = NextHookDispatchNumber(&g_lunarAdventureNametagDispatchCount);
+    if (dispatchNumber <= 30) {
+        std::string contentText;
+        jclass componentRuntimeClass = env->GetObjectClass(component);
+        if (componentRuntimeClass && !env->ExceptionCheck()) {
+            jmethodID contentGet = GetMethodIDCompat(env,
+                componentRuntimeClass, "content", "()Ljava/lang/String;");
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                contentGet = nullptr;
             }
-            if (env->ExceptionCheck()) env->ExceptionClear();
-        }
-        contentGet = g_lunarAdventureTextContentGet;
-        contentSet = g_lunarAdventureTextContentSet;
-    }
-
-    std::string contentText;
-    if (contentGet) {
-        jstring contentString = (jstring)env->CallObjectMethod(component, contentGet);
-        if (contentString && !env->ExceptionCheck()) {
-            contentText = JStringToUtf8(env, contentString);
+            if (contentGet) {
+                jstring contentString = (jstring)env->CallObjectMethod(component, contentGet);
+                if (contentString && !env->ExceptionCheck()) {
+                    contentText = JStringToUtf8(env, contentString);
+                }
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                if (contentString) env->DeleteLocalRef(contentString);
+            }
         }
         if (env->ExceptionCheck()) env->ExceptionClear();
-        if (contentString) env->DeleteLocalRef(contentString);
-    }
-
-    const LONG dispatchNumber = InterlockedIncrement(&g_lunarAdventureNametagDispatchCount);
-    if (dispatchNumber <= 30) {
+        if (componentRuntimeClass) env->DeleteLocalRef(componentRuntimeClass);
         DebugLog("Lunar Adventure nametag dispatch=%ld player=%d active=%d content=%s",
             dispatchNumber,
             isPlayer ? 1 : 0,
@@ -12227,6 +12412,201 @@ bool EnsurePublicWinsRenderedComponentHelper(JNIEnv* env) {
         return false;
     }
     return true;
+}
+
+jclass g_realPingHelperClass = nullptr;
+jmethodID g_realPingEnsure = nullptr;
+jmethodID g_realPingGet = nullptr;
+jmethodID g_realPingStatus = nullptr;
+jmethodID g_realPingStat = nullptr;
+int g_realPingSetupAttempts = 0;
+
+// Reflected java.lang.reflect.Method for a game method, resolved for this client's names.
+jobject ReflectGameMethod(JNIEnv* env, const char* owner, const char* name, const char* descriptor) {
+    jclass cls = FindClassLoose(env, owner);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); cls = nullptr; }
+    if (!cls) return nullptr;
+    jmethodID id = GetMethodIDCompat(env, cls, name, descriptor);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); id = nullptr; }
+    jobject method = id ? env->ToReflectedMethod(cls, id, JNI_FALSE) : nullptr;
+    if (env->ExceptionCheck()) { env->ExceptionClear(); method = nullptr; }
+    env->DeleteLocalRef(cls);
+    return method;
+}
+
+// Reflected java.lang.reflect.Field for a game field, resolved for this client's names.
+jobject ReflectGameField(JNIEnv* env, const char* owner, const char* name, const char* descriptor, bool isStatic) {
+    jclass cls = FindClassLoose(env, owner);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); cls = nullptr; }
+    if (!cls) return nullptr;
+    jfieldID id = isStatic ? GetStaticFieldIDCompat(env, cls, name, descriptor) : GetFieldIDCompat(env, cls, name, descriptor);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); id = nullptr; }
+    jobject field = id ? env->ToReflectedField(cls, id, isStatic ? JNI_TRUE : JNI_FALSE) : nullptr;
+    if (env->ExceptionCheck()) { env->ExceptionClear(); field = nullptr; }
+    env->DeleteLocalRef(cls);
+    return field;
+}
+
+// A new, empty class loader whose parent is `parent`, so a helper defined in it is this injection's own copy
+// (a reinjected build never picks up the class an earlier injection defined) while netty still resolves.
+jobject NewChildClassLoader(JNIEnv* env, jobject parent) {
+    jclass urlLoaderClass = env->FindClass("java/net/URLClassLoader");
+    jclass urlClass = env->FindClass("java/net/URL");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    jobject loader = nullptr;
+    if (urlLoaderClass && urlClass) {
+        jmethodID ctor = env->GetMethodID(urlLoaderClass, "<init>", "([Ljava/net/URL;Ljava/lang/ClassLoader;)V");
+        if (env->ExceptionCheck()) { env->ExceptionClear(); ctor = nullptr; }
+        jobjectArray noUrls = ctor ? env->NewObjectArray(0, urlClass, nullptr) : nullptr;
+        if (env->ExceptionCheck()) { env->ExceptionClear(); noUrls = nullptr; }
+        if (ctor && noUrls) loader = env->NewObject(urlLoaderClass, ctor, noUrls, parent);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); loader = nullptr; }
+        if (noUrls) env->DeleteLocalRef(noUrls);
+    }
+    if (urlLoaderClass) env->DeleteLocalRef(urlLoaderClass);
+    if (urlClass) env->DeleteLocalRef(urlClass);
+    return loader;
+}
+
+// Loads TntTagRealPingV3 (a read-only netty packet watcher) next to the game's classes and hands it the
+// fields it needs. Tries a few times (the game may still be starting), then gives up for this session.
+bool EnsureRealPingHelper(JNIEnv* env) {
+    if (!env) return false;
+    if (g_realPingHelperClass) return true;
+    if (g_realPingSetupAttempts >= 5) return false;
+    g_realPingSetupAttempts++;
+
+    jclass mcClass = FindClassLoose(env, "ave");
+    if (env->ExceptionCheck()) { env->ExceptionClear(); mcClass = nullptr; }
+    if (!mcClass) return false;
+
+    jclass helperClass = nullptr;
+    {
+        jobject gameLoader = GetClassLoaderForClass(env, mcClass);
+        jobject ownLoader = NewChildClassLoader(env, gameLoader);
+        DebugLog("Real ping helper loader %s", ownLoader ? "fresh child loader" : "game loader (child loader failed)");
+        helperClass = env->DefineClass("TntTagRealPingV3", ownLoader ? ownLoader : gameLoader,
+            reinterpret_cast<const jbyte*>(kRealPingHelperClass), (jsize)sizeof(kRealPingHelperClass));
+        if (ownLoader) env->DeleteLocalRef(ownLoader);
+        if (gameLoader) env->DeleteLocalRef(gameLoader);
+        if (env->ExceptionCheck()) {
+            // Only reachable on the game-loader fallback when an earlier injection already defined it there.
+            env->ExceptionClear();
+            if (helperClass) env->DeleteLocalRef(helperClass);
+            helperClass = FindClassLoose(env, "TntTagRealPingV3");
+            if (env->ExceptionCheck()) { env->ExceptionClear(); helperClass = nullptr; }
+        }
+        if (!helperClass) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (helperClass) env->DeleteLocalRef(helperClass);
+            env->DeleteLocalRef(mcClass);
+            DebugLog("Real ping helper failed to define");
+            return false;
+        }
+    }
+    env->DeleteLocalRef(mcClass);
+
+    jobject fMc = ReflectGameField(env, "ave", "S", "Lave;", true);
+    // Minecraft.myNetworkManager is only set in singleplayer; on a server the connection lives on the
+    // play handler (Minecraft.getNetHandler().netManager), so the helper tries that first.
+    jobject fNet = ReflectGameField(env, "ave", "av", "Lek;", false);
+    jobject mGetNetHandler = ReflectGameMethod(env, "ave", "u", "()Lbcy;");
+    jobject fHandlerNet = ReflectGameField(env, "bcy", "c", "Lek;", false);
+    DebugLog("Real ping fields mc=%d net=%d getNetHandler=%d handlerNet=%d",
+        fMc ? 1 : 0, fNet ? 1 : 0, mGetNetHandler ? 1 : 0, fHandlerNet ? 1 : 0);
+    jobject fChannel = ReflectGameField(env, "ek", "k", "Lio/netty/channel/Channel;", false);
+    jobject fAttackId = ReflectGameField(env, "in", "a", "I", false);
+    jobject fAttackAction = ReflectGameField(env, "in", "b", "Lin$a;", false);
+    jobject fStatusId = ReflectGameField(env, "gi", "a", "I", false);
+    jobject fStatusOp = ReflectGameField(env, "gi", "b", "B", false);
+    // S0BPacketAnimation entityId/type: other players' swings, used to drop hurts that were really their hit.
+    jobject fSwingId = ReflectGameField(env, "fq", "a", "I", false);
+    jobject fSwingType = ReflectGameField(env, "fq", "b", "I", false);
+    if (!fSwingId || !fSwingType) {
+        DebugLog("Real ping swing fields missing id=%d type=%d (other-swing filter off)", fSwingId ? 1 : 0, fSwingType ? 1 : 0);
+        if (fSwingId) { env->DeleteLocalRef(fSwingId); fSwingId = nullptr; }
+        if (fSwingType) { env->DeleteLocalRef(fSwingType); fSwingType = nullptr; }
+    }
+    jobject attack = nullptr;
+    {
+        jclass actionClass = FindClassLoose(env, "in$a");
+        if (env->ExceptionCheck()) { env->ExceptionClear(); actionClass = nullptr; }
+        if (actionClass) {
+            jfieldID attackId = GetStaticFieldIDCompat(env, actionClass, "b", "Lin$a;");
+            if (env->ExceptionCheck()) { env->ExceptionClear(); attackId = nullptr; }
+            if (attackId) attack = env->GetStaticObjectField(actionClass, attackId);
+            if (env->ExceptionCheck()) { env->ExceptionClear(); attack = nullptr; }
+            env->DeleteLocalRef(actionClass);
+        }
+    }
+
+    bool ok = false;
+    if (fMc && (fNet || (mGetNetHandler && fHandlerNet)) && fChannel && fAttackId && fAttackAction && attack &&
+        fStatusId && fStatusOp) {
+        jmethodID setup = env->GetStaticMethodID(helperClass, "setup",
+            "(Ljava/lang/reflect/Field;Ljava/lang/reflect/Field;Ljava/lang/reflect/Method;Ljava/lang/reflect/Field;"
+            "Ljava/lang/reflect/Field;Ljava/lang/reflect/Field;Ljava/lang/reflect/Field;Ljava/lang/Object;"
+            "Ljava/lang/reflect/Field;Ljava/lang/reflect/Field;Ljava/lang/reflect/Field;Ljava/lang/reflect/Field;)Z");
+        if (env->ExceptionCheck()) { env->ExceptionClear(); setup = nullptr; }
+        g_realPingEnsure = env->GetStaticMethodID(helperClass, "ensure", "()Z");
+        if (env->ExceptionCheck()) { env->ExceptionClear(); g_realPingEnsure = nullptr; }
+        g_realPingGet = env->GetStaticMethodID(helperClass, "ping", "()I");
+        if (env->ExceptionCheck()) { env->ExceptionClear(); g_realPingGet = nullptr; }
+        g_realPingStatus = env->GetStaticMethodID(helperClass, "status", "()Ljava/lang/String;");
+        if (env->ExceptionCheck()) { env->ExceptionClear(); g_realPingStatus = nullptr; }
+        g_realPingStat = env->GetStaticMethodID(helperClass, "stat", "(I)I");
+        if (env->ExceptionCheck()) { env->ExceptionClear(); g_realPingStat = nullptr; }
+        if (setup && g_realPingEnsure && g_realPingGet && g_realPingStat) {
+            ok = env->CallStaticBooleanMethod(helperClass, setup, fMc, fNet, mGetNetHandler, fHandlerNet, fChannel,
+                fAttackId, fAttackAction, attack, fStatusId, fStatusOp, fSwingId, fSwingType) == JNI_TRUE;
+            if (env->ExceptionCheck()) { env->ExceptionClear(); ok = false; }
+        }
+    }
+    DebugLog("Real ping helper setup %s (attempt %d)", ok ? "ok" : "failed", g_realPingSetupAttempts);
+    jobject refs[] = { fMc, fNet, mGetNetHandler, fHandlerNet, fChannel, fAttackId, fAttackAction, fStatusId, fStatusOp, fSwingId, fSwingType, attack };
+    for (jobject r : refs) if (r) env->DeleteLocalRef(r);
+    if (ok) g_realPingHelperClass = (jclass)env->NewGlobalRef(helperClass);
+    env->DeleteLocalRef(helperClass);
+    return g_realPingHelperClass != nullptr;
+}
+
+// Called from the worker loop: keeps the watcher on the current connection and copies out the ping.
+void PollRealPing(JNIEnv* env, ULONGLONG nowMs) {
+    static ULONGLONG s_lastEnsureMs = 0;
+    static ULONGLONG s_lastReadMs = 0;
+    if (!g_guiExtrasRealPing) {
+        for (int i = 0; i < REAL_PING_STAT_COUNT; i++) InterlockedExchange(&g_realPingStats[i], i == REAL_PING_COUNT ? 0 : -1);
+        return;
+    }
+    if (s_lastEnsureMs != 0 && nowMs - s_lastEnsureMs < 1000 && !g_realPingHelperClass) return;
+    if (s_lastEnsureMs == 0 || nowMs - s_lastEnsureMs >= 1000) {
+        s_lastEnsureMs = nowMs;
+        if (!EnsureRealPingHelper(env)) return;
+        env->CallStaticBooleanMethod(g_realPingHelperClass, g_realPingEnsure);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    if (g_realPingHelperClass && (s_lastReadMs == 0 || nowMs - s_lastReadMs >= 100)) {
+        for (int i = 0; i < REAL_PING_STAT_COUNT; i++) {
+            jint value = env->CallStaticIntMethod(g_realPingHelperClass, g_realPingStat, (jint)i);
+            if (env->ExceptionCheck()) { env->ExceptionClear(); value = i == REAL_PING_COUNT ? 0 : -1; }
+            InterlockedExchange(&g_realPingStats[i], (LONG)value);
+        }
+        s_lastReadMs = nowMs;
+    }
+    static ULONGLONG s_lastStatusMs = 0;
+    if (g_realPingHelperClass && g_realPingStatus && (s_lastStatusMs == 0 || nowMs - s_lastStatusMs >= 5000)) {
+        s_lastStatusMs = nowMs;
+        jstring text = (jstring)env->CallStaticObjectMethod(g_realPingHelperClass, g_realPingStatus);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); text = nullptr; }
+        if (text) {
+            const char* chars = env->GetStringUTFChars(text, nullptr);
+            if (chars) {
+                DebugLog("Real ping status %s", chars);
+                env->ReleaseStringUTFChars(text, chars);
+            }
+            env->DeleteLocalRef(text);
+        }
+    }
 }
 
 bool EnsureNameTagHelper(JNIEnv* env) {
@@ -13371,6 +13751,35 @@ const char* const kWheatStageTextureResourcePaths[] = {
     "minecraft:textures/blocks/wheat_stage_6.png",
     "minecraft:textures/blocks/wheat_stage_7.png"
 };
+constexpr int kWheatStageSpriteCount = (int)(sizeof(kWheatStageSpriteNames) / sizeof(kWheatStageSpriteNames[0]));
+
+// The wheat override re-read the PNG, rebuilt its mipmaps and uploaded it into
+// every stage sprite on each 500 ms refresh, even though the pixels never
+// change. A resource reload or mipmap change builds new sprite objects, so the
+// refresh now only checks that the atlas still holds the sprites the override
+// was uploaded into, and uploads again when they changed. A full upload still
+// runs every kWheatFullRefreshIntervalMs in case something else redraws them.
+constexpr ULONGLONG kWheatFullRefreshIntervalMs = 5000;
+jweak g_wheatUploadedSprites[kWheatStageSpriteCount] = {};
+ULONGLONG g_wheatLastUploadMs = 0;
+
+void ClearWheatUploadedSprites(JNIEnv* env) {
+    for (int i = 0; i < kWheatStageSpriteCount; ++i) {
+        if (g_wheatUploadedSprites[i] && env) env->DeleteWeakGlobalRef(g_wheatUploadedSprites[i]);
+        g_wheatUploadedSprites[i] = nullptr;
+    }
+    g_wheatLastUploadMs = 0;
+}
+
+void RememberWheatUploadedSprites(JNIEnv* env, jobject stageSprites[], ULONGLONG nowMs) {
+    ClearWheatUploadedSprites(env);
+    if (!env) return;
+    for (int i = 0; i < kWheatStageSpriteCount; ++i) {
+        if (stageSprites[i]) g_wheatUploadedSprites[i] = env->NewWeakGlobalRef(stageSprites[i]);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    g_wheatLastUploadMs = nowMs;
+}
 
 bool InitTntVisualJNI() {
     if (g_tntVisualJNI.failed) {
@@ -14190,17 +14599,50 @@ bool ApplyWheatStage1OverrideWithEnv(JNIEnv* env) {
         }
     }
 
+    // Log the first success and recoveries, not every refresh: this runs on
+    // the render thread and the summary costs a JNI call per sprite.
+    static bool s_lastLoggedWheatSuccess = false;
     ULONGLONG now = GetTickCount64();
-    if ((!success || (now - s_lastWheatDebugLogMs) >= 2000) && (success || s_lastWheatDebugLogMs == 0)) {
+    if ((success && !s_lastLoggedWheatSuccess) || (!success && s_lastWheatDebugLogMs == 0)) {
         std::string summary;
         AppendResolvedWheatStageSummary(env, stageSprites, (int)(sizeof(stageSprites) / sizeof(stageSprites[0])), summary);
         DebugLog("Wheat override apply success=%d source=%dx%d %s", success ? 1 : 0, sourceWidth, sourceHeight, summary.c_str());
         s_lastWheatDebugLogMs = now;
     }
+    s_lastLoggedWheatSuccess = success;
+
+    if (success) RememberWheatUploadedSprites(env, stageSprites, now);
+    else ClearWheatUploadedSprites(env);
 
     ReleaseResolvedSprites(env, stageSprites, (int)(sizeof(stageSprites) / sizeof(stageSprites[0])));
     env->DeleteLocalRef(textureMap);
     return success;
+}
+
+// True when the atlas still holds the same stage sprites the override was last
+// uploaded into, so the uploaded pixels are still there.
+bool WheatOverrideStillUploadedWithEnv(JNIEnv* env, ULONGLONG nowMs) {
+    if (!env || !g_tntVisualJNI.inited || g_tntVisualJNI.failed) return false;
+    if (g_wheatLastUploadMs == 0 || nowMs - g_wheatLastUploadMs >= kWheatFullRefreshIntervalMs) return false;
+
+    jobject textureMap = GetBlockTextureMapWithEnv(env);
+    if (!textureMap) return false;
+    jobject stageSprites[kWheatStageSpriteCount] = {};
+    ResolveWheatStageSprites(env, textureMap, stageSprites, kWheatStageSpriteCount);
+
+    bool same = true;
+    for (int i = 0; i < kWheatStageSpriteCount && same; ++i) {
+        same = stageSprites[i] && g_wheatUploadedSprites[i] &&
+            env->IsSameObject(stageSprites[i], g_wheatUploadedSprites[i]);
+    }
+
+    ReleaseResolvedSprites(env, stageSprites, kWheatStageSpriteCount);
+    env->DeleteLocalRef(textureMap);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+    }
+    return same;
 }
 
 bool RestoreWheatStageOverrideWithEnv(JNIEnv* env) {
@@ -14385,7 +14827,10 @@ void UpdateTntVisualOverridesOnRenderThread() {
 
     if (shouldApplyWheatOverride) {
         if (!g_tntVisualJNI.wheatApplied || (now - g_tntVisualJNI.lastWheatRefreshMs) >= kTntVisualRefreshIntervalMs) {
-            if (ApplyWheatStage1OverrideWithEnv(env)) {
+            if (g_tntVisualJNI.wheatApplied && WheatOverrideStillUploadedWithEnv(env, now)) {
+                g_tntVisualJNI.lastWheatRefreshMs = now;
+            }
+            else if (ApplyWheatStage1OverrideWithEnv(env)) {
                 g_tntVisualJNI.wheatApplied = true;
                 g_tntVisualJNI.lastWheatRefreshMs = now;
             }
@@ -14394,6 +14839,7 @@ void UpdateTntVisualOverridesOnRenderThread() {
     else if (g_tntVisualJNI.wheatApplied && RestoreWheatStageOverrideWithEnv(env)) {
         g_tntVisualJNI.wheatApplied = false;
         g_tntVisualJNI.lastWheatRefreshMs = 0;
+        ClearWheatUploadedSprites(env);
     }
 
     if (shouldApplyBeaconOverride) {
@@ -14412,6 +14858,25 @@ void UpdateTntVisualOverridesOnRenderThread() {
     if (restoreOnly && !g_tntVisualJNI.wheatApplied && !g_tntVisualJNI.beaconApplied) {
         InterlockedExchange(&g_tntVisualRestoreCompleted, 1);
     }
+}
+
+// True when UpdateTntVisualOverridesOnRenderThread has something to apply,
+// refresh or restore on this frame. The glClear hook checks this before its
+// glGet query, which stalls drivers that run GL on a worker thread (NVIDIA
+// threaded optimisation). An applied override only needs a refresh every
+// kTntVisualRefreshIntervalMs, so the frames in between skip the query too.
+bool TntVisualMaintenanceNeeded() {
+    if (InterlockedCompareExchange(&g_tntVisualRestoreRequested, 0, 0) != 0) return true;
+    bool tntTagActive = InterlockedCompareExchange(&g_tntTagGameActive, 0, 0) != 0;
+    bool wheatDesired = tntTagActive && g_guiExtrasForceWheatStage1;
+    bool beaconDesired = tntTagActive && g_guiExtrasHideBeaconBeams;
+    if (wheatDesired != g_tntVisualJNI.wheatApplied || beaconDesired != g_tntVisualJNI.beaconApplied) return true;
+    if (!wheatDesired && !beaconDesired) return false;
+
+    ULONGLONG now = GetTickCount64();
+    if (wheatDesired && now - g_tntVisualJNI.lastWheatRefreshMs >= kTntVisualRefreshIntervalMs) return true;
+    if (beaconDesired && now - g_tntVisualJNI.lastBeaconRefreshMs >= kTntVisualRefreshIntervalMs) return true;
+    return false;
 }
 
 // =============================================================
@@ -14435,7 +14900,10 @@ typedef void (APIENTRY* glOrtho_t)(GLdouble, GLdouble, GLdouble, GLdouble, GLdou
 extern glOrtho_t o_glOrtho;
 
 void BeginOrtho(int w, int h) {
-    glPushAttrib(GL_ALL_ATTRIB_BITS);
+    // Save only the state changed below. GL_ALL_ATTRIB_BITS copies every
+    // texture unit, light and pixel map each time and runs once per overlay
+    // per frame.
+    glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_CURRENT_BIT | GL_TRANSFORM_BIT);
     glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity();
     if (o_glOrtho) o_glOrtho(0, w, h, 0, -1, 1);
     else glOrtho(0, w, h, 0, -1, 1);
@@ -14458,27 +14926,50 @@ void DrawRect(float x, float y, float w, float h, float r, float g, float b, flo
     glEnd();
 }
 
+// Overlay text is emitted as one quad per horizontal run of lit pixels, all
+// inside a single glBegin(GL_QUADS) per string. A separate glBegin/glEnd for
+// every pixel cost hundreds to thousands of immediate-mode calls per frame.
+inline void EmitQuad(float x, float y, float w, float h) {
+    glVertex2f(x, y); glVertex2f(x + w, y); glVertex2f(x + w, y + h); glVertex2f(x, y + h);
+}
+
+// One pass of a 5x7 glyph. Call between glBegin(GL_QUADS) and glEnd().
+void EmitGlyphRows(float x, float y, float ps, const unsigned char* rows) {
+    for (int row = 0; row < 7; row++) {
+        const unsigned char bits = rows[row];
+        int col = 0;
+        while (col < 5) {
+            if (!(bits & (0x10 >> col))) { col++; continue; }
+            const int start = col;
+            while (col < 5 && (bits & (0x10 >> col))) col++;
+            EmitQuad(x + start * ps, y + row * ps, (col - start) * ps, ps);
+        }
+    }
+}
+
+// Glyph with its drop shadow. Call between glBegin(GL_QUADS) and glEnd().
+void EmitShadowedGlyph(float x, float y, float ps, const unsigned char* rows, float r, float g, float b) {
+    glColor4f(r * 0.25f, g * 0.25f, b * 0.25f, 1.0f);
+    EmitGlyphRows(x + ps, y + ps, ps, rows);
+    glColor4f(r, g, b, 1.0f);
+    EmitGlyphRows(x, y, ps, rows);
+}
+
+// Call between glBegin(GL_QUADS) and glEnd().
 float DrawBitmapChar(float x, float y, float ps, char c, float r, float g, float b) {
     int idx = -1;
     if (c >= '0' && c <= '9') idx = c - '0';
     else if (c == '.') idx = 10;
     else return ps * 3.0f;
-    const unsigned char* rows = FONT_5x7[idx];
-    float sr = r * 0.25f, sg = g * 0.25f, sb = b * 0.25f;
-    for (int row = 0; row < 7; row++)
-        for (int col = 0; col < 5; col++)
-            if (rows[row] & (0x10 >> col))
-                DrawRect(x + (col + 1) * ps, y + (row + 1) * ps, ps, ps, sr, sg, sb, 1);
-    for (int row = 0; row < 7; row++)
-        for (int col = 0; col < 5; col++)
-            if (rows[row] & (0x10 >> col))
-                DrawRect(x + col * ps, y + row * ps, ps, ps, r, g, b, 1);
+    EmitShadowedGlyph(x, y, ps, FONT_5x7[idx], r, g, b);
     return (c == '.') ? ps * 4.0f : ps * 6.0f;
 }
 
 float DrawBitmapString(float x, float y, float ps, const std::string& text, float r, float g, float b) {
     float cx = x;
+    glBegin(GL_QUADS);
     for (char c : text) cx += DrawBitmapChar(cx, y, ps, c, r, g, b);
+    glEnd();
     return cx - x;
 }
 
@@ -14501,6 +14992,159 @@ void GetTimerDrawMetrics(int w, int h, const std::string& display, float& posX, 
         posX = g_config.GetX(w);
         posY = g_config.GetY(h);
     }
+}
+
+// Small 5x7 glyphs the timer font doesn't have, for the Real Ping readout.
+static const unsigned char kRealPingGlyphM[7] = { 0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x15 };
+static const unsigned char kRealPingGlyphS[7] = { 0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E };
+static const unsigned char kRealPingGlyphDash[7] = { 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 };
+
+// Call between glBegin(GL_QUADS) and glEnd().
+float DrawRealPingGlyph(float x, float y, float ps, const unsigned char* rows, float r, float g, float b) {
+    EmitShadowedGlyph(x, y, ps, rows, r, g, b);
+    return ps * 6.0f;
+}
+
+// Lower-case letters for the Real Ping detail line ("avg 141  min 120  max 160").
+static const unsigned char kRealPingGlyphA[7] = { 0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F };
+static const unsigned char kRealPingGlyphV[7] = { 0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04 };
+static const unsigned char kRealPingGlyphG[7] = { 0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E };
+static const unsigned char kRealPingGlyphI[7] = { 0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E };
+static const unsigned char kRealPingGlyphN[7] = { 0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11 };
+static const unsigned char kRealPingGlyphX[7] = { 0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11 };
+
+static const unsigned char* RealPingLetter(char c) {
+    switch (c) {
+    case 'a': return kRealPingGlyphA;
+    case 'v': return kRealPingGlyphV;
+    case 'g': return kRealPingGlyphG;
+    case 'i': return kRealPingGlyphI;
+    case 'n': return kRealPingGlyphN;
+    case 'x': return kRealPingGlyphX;
+    case 'm': return kRealPingGlyphM;
+    case 's': return kRealPingGlyphS;
+    case '-': return kRealPingGlyphDash;
+    default: return nullptr;
+    }
+}
+
+// Width of one Real Ping string (digits, the letters above, spaces).
+float MeasureRealPingText(float ps, const std::string& text) {
+    float w = 0.0f;
+    for (char c : text) {
+        if (c >= '0' && c <= '9') w += ps * 6.0f;
+        else if (RealPingLetter(c)) w += ps * 6.0f;
+        else w += ps * 3.0f;
+    }
+    return w;
+}
+
+// Draws digits in (r,g,b) and letters in the dimmer (lr,lg,lb). Returns the width drawn.
+float DrawRealPingText(float x, float y, float ps, const std::string& text, float r, float g, float b, float lr, float lg, float lb) {
+    float cx = x;
+    glBegin(GL_QUADS);
+    for (char c : text) {
+        if (c >= '0' && c <= '9') cx += DrawBitmapChar(cx, y, ps, c, r, g, b);
+        else if (const unsigned char* rows = RealPingLetter(c)) cx += DrawRealPingGlyph(cx, y, ps, rows, lr, lg, lb);
+        else cx += ps * 3.0f;
+    }
+    glEnd();
+    return cx - x;
+}
+
+void GetRealPingColour(LONG ping, float& r, float& g, float& b) {
+    switch (g_guiRealPingColour) {
+    case REAL_PING_COLOUR_AQUA: r = 0.33f; g = 1.0f; b = 1.0f; return;
+    case REAL_PING_COLOUR_GOLD: r = 1.0f; g = 0.67f; b = 0.0f; return;
+    case REAL_PING_COLOUR_BY_PING:
+        if (ping < 0) { r = 0.7f; g = 0.7f; b = 0.7f; }
+        else if (ping <= 80) { r = 0.33f; g = 1.0f; b = 0.33f; }
+        else if (ping <= 130) { r = 1.0f; g = 1.0f; b = 0.33f; }
+        else if (ping <= 180) { r = 1.0f; g = 0.67f; b = 0.0f; }
+        else { r = 1.0f; g = 0.33f; b = 0.33f; }
+        return;
+    default: r = 1.0f; g = 1.0f; b = 1.0f; return;
+    }
+}
+
+float GetRealPingPixelSize() {
+    switch (g_guiRealPingSize) {
+    case REAL_PING_SIZE_MEDIUM: return 2.25f;
+    case REAL_PING_SIZE_LARGE: return 3.0f;
+    default: return 1.5f;
+    }
+}
+
+// Where the readout was last drawn (window pixels), for dragging it in game.
+static float g_realPingDrawX = 0.0f, g_realPingDrawY = 0.0f, g_realPingDrawW = 0.0f, g_realPingDrawH = 0.0f;
+static bool g_realPingDragging = false;
+static float g_realPingDragOffsetX = 0.0f, g_realPingDragOffsetY = 0.0f;
+
+// Real ping (from your own hits, see TntTagRealPingV3.java): "138ms", or "--ms" before your first hits on this
+// server, plus an optional "avg 141  min 120  max 160" line. The last values stay greyed out once they're more
+// than 30 seconds old. Drag it with the cursor free (chat or inventory open) to move it.
+void DrawRealPingOverlay(int w, int h) {
+    if (!g_config.visible || !g_guiExtrasRealPing || w <= 0 || h <= 0) return;
+    int show = (g_guiRealPingShow >= REAL_PING_MEDIAN && g_guiRealPingShow <= REAL_PING_LAST) ? g_guiRealPingShow : REAL_PING_MEDIAN;
+    LONG ping = InterlockedCompareExchange(&g_realPingStats[show], 0, 0);
+    LONG avg = InterlockedCompareExchange(&g_realPingStats[REAL_PING_AVERAGE], 0, 0);
+    LONG lo = InterlockedCompareExchange(&g_realPingStats[REAL_PING_MIN], 0, 0);
+    LONG hi = InterlockedCompareExchange(&g_realPingStats[REAL_PING_MAX], 0, 0);
+    LONG age = InterlockedCompareExchange(&g_realPingStats[REAL_PING_AGE], 0, 0);
+    bool stale = ping >= 0 && age > kRealPingStaleSeconds;
+
+    float ps = GetRealPingPixelSize();
+    float r, g, b;
+    GetRealPingColour(ping, r, g, b);
+    const float dim = 0.7f;
+
+    std::string mainText = (ping >= 0 ? std::to_string((long)ping) : std::string("--")) + "ms";
+    float mainW = MeasureRealPingText(ps, mainText);
+    float lineH = ps * 8.0f;
+    float detailPs = ps * 0.75f;
+    std::string detailText;
+    float detailW = 0.0f;
+    if (g_guiRealPingDetails) {
+        if (ping >= 0 && avg >= 0 && lo >= 0 && hi >= 0) {
+            detailText = "avg " + std::to_string((long)avg) + "  min " + std::to_string((long)lo) + "  max " + std::to_string((long)hi);
+        }
+        else {
+            detailText = "avg --  min --  max --";
+        }
+        detailW = MeasureRealPingText(detailPs, detailText);
+    }
+    float contentW = max(mainW, detailW);
+    float contentH = lineH + (detailText.empty() ? 0.0f : detailPs * 8.0f + ps);
+
+    float pad = ps * 2.0f;
+    float x = ClampFloat(g_realPingXPct * w, 0.0f, max(0.0f, w - contentW - pad * 2.0f));
+    float y = ClampFloat(g_realPingYPct * h, 0.0f, max(0.0f, h - contentH - pad * 2.0f));
+    g_realPingDrawX = x;
+    g_realPingDrawY = y;
+    g_realPingDrawW = contentW + pad * 2.0f;
+    g_realPingDrawH = contentH + pad * 2.0f;
+
+    BeginOrtho(w, h);
+    if (g_guiRealPingBackground || g_realPingDragging) {
+        DrawRect(x, y, g_realPingDrawW, g_realPingDrawH, 0.0f, 0.0f, 0.0f, g_realPingDragging ? 0.55f : 0.4f);
+    }
+    float tx = x + pad;
+    float ty = y + pad;
+    if (ping >= 0 && !stale) DrawRealPingText(tx, ty, ps, mainText, r, g, b, r * dim, g * dim, b * dim);
+    else DrawRealPingText(tx, ty, ps, mainText, 0.55f, 0.55f, 0.55f, 0.4f, 0.4f, 0.4f);
+    if (!detailText.empty()) {
+        float detail = stale ? 0.55f : 0.85f;
+        DrawRealPingText(tx, ty + lineH + ps, detailPs, detailText, detail, detail, detail, detail * 0.7f, detail * 0.7f, detail * 0.7f);
+    }
+    EndOrtho();
+}
+
+// True when the game shows a cursor (chat, inventory, menus), so a click can't be an attack.
+bool IsGameCursorFree() {
+    CURSORINFO ci = {};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci)) return false;
+    return (ci.flags & CURSOR_SHOWING) != 0 && ci.hCursor != nullptr;
 }
 
 void DrawOverlay(int w, int h) {
@@ -14533,8 +15177,9 @@ void DrawOverlay(int w, int h) {
             glEnd();
         }
     }
+    // No glFlush: SwapBuffers submits the frame, and a mid-frame flush (the
+    // OBS path draws from glOrtho) only forces an early command submission.
     EndOrtho();
-    glFlush();
 }
 
 bool IsLikelyHudOrthoProjection(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdouble zNear, GLdouble zFar) {
@@ -14558,6 +15203,11 @@ glClear_t o_glClear = nullptr;
 glOrtho_t o_glOrtho = nullptr;
 typedef void (APIENTRY* glBlendFuncSeparate_t)(GLenum, GLenum, GLenum, GLenum);
 glBlendFuncSeparate_t g_realGlBlendFuncSeparateProc = nullptr;
+// The last original the patch saw. ResetBlendFuncSeparatePatchState clears
+// g_realGlBlendFuncSeparateProc while LWJGL's capabilities still point at the
+// hook, and with crosshair mode off nothing repatches it, so the hook falls
+// back to this instead of dropping every glBlendFuncSeparate call.
+glBlendFuncSeparate_t g_lastGlBlendFuncSeparateProc = nullptr;
 WNDPROC o_wndProc = nullptr;
 volatile LONG g_timerCaptureFrameDrawn = 0;
 
@@ -14574,6 +15224,7 @@ void ResetBlendFuncSeparatePatchState() {
 
 void APIENTRY hk_glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {
     glBlendFuncSeparate_t realProc = g_realGlBlendFuncSeparateProc;
+    if (!realProc) realProc = g_lastGlBlendFuncSeparateProc;
     if (!realProc) return;
     if (InterlockedCompareExchange(&g_shutdownRequested, 0, 0) != 0) {
         realProc(sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha);
@@ -14596,6 +15247,9 @@ void APIENTRY hk_glOrtho(GLdouble left, GLdouble right, GLdouble bottom, GLdoubl
     if (InterlockedCompareExchange(&g_shutdownRequested, 0, 0) != 0) return;
     if (!g_guiTimerObsScreenshotsEnabled) return;
     if (!isHudProjection) return;
+    // Same gate DrawOverlay applies, checked before the glGet below: with no
+    // timer on screen this hook would otherwise query GL once a frame for nothing.
+    if (!g_config.visible || !g_guiTimerEnabled || !IsOnScreenTimerVisible()) return;
     if (InterlockedCompareExchange(&g_timerCaptureFrameDrawn, 1, 0) != 0) return;
 
     GLint viewport[4] = {};
@@ -14633,6 +15287,7 @@ bool PatchBlendFuncSeparateCapabilities(JNIEnv* env, jobject capabilities) {
         if (!saved) return false;
         // Recover the original after a context switch resets the fast path.
         g_realGlBlendFuncSeparateProc = reinterpret_cast<glBlendFuncSeparate_t>((intptr_t)saved->originalProc);
+        g_lastGlBlendFuncSeparateProc = g_realGlBlendFuncSeparateProc;
         return true;
     }
     if (!currentProc) return false;
@@ -14648,6 +15303,7 @@ bool PatchBlendFuncSeparateCapabilities(JNIEnv* env, jobject capabilities) {
     }
     saved->originalProc = currentProc;
     g_realGlBlendFuncSeparateProc = reinterpret_cast<glBlendFuncSeparate_t>((intptr_t)currentProc);
+    g_lastGlBlendFuncSeparateProc = g_realGlBlendFuncSeparateProc;
     env->SetLongField(capabilities, g_glBlendFuncSeparateField, hookProc);
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
@@ -14837,6 +15493,7 @@ void APIENTRY hk_glClear(GLbitfield mask) {
     // Texture uploads run at most once per frame, and only outside
     // shader passes.
     if (InterlockedCompareExchange(&g_tntVisualFrameMaintenanceDone, 0, 0) == 0 &&
+        TntVisualMaintenanceNeeded() &&
         IsSafeClearForTextureMaintenance()) {
         InterlockedExchange(&g_tntVisualFrameMaintenanceDone, 1);
         UpdateTntVisualOverridesOnRenderThread();
@@ -14913,6 +15570,7 @@ BOOL WINAPI hk_SwapBuffers(HDC hdc) {
                 InterlockedCompareExchange(&g_timerCaptureFrameDrawn, 0, 0) == 0) {
                 DrawOverlay(rect.right, rect.bottom);
             }
+            DrawRealPingOverlay(rect.right, rect.bottom);
         }
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -14962,18 +15620,6 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     float my = (float)HIWORD(lParam);
     if (msg == WM_MOUSEMOVE) { g_mouseX = mx; g_mouseY = my; }
 
-    std::string timerDisplay;
-    if (IsOnScreenTimerVisible() && g_screenW > 0 && g_screenH > 0) timerDisplay = FormatTimerText(GetDecimalSeconds());
-
-    float posX = 0.0f;
-    float posY = 0.0f;
-    float textW = 0.0f;
-    float textH = 0.0f;
-    float ps = 0.0f;
-    if (!timerDisplay.empty()) GetTimerDrawMetrics(g_screenW, g_screenH, timerDisplay, posX, posY, textW, textH, ps);
-    float handleSize = ps * 6.0f;
-    float hx = posX + textW, hy = posY + textH;
-
     switch (msg) {
     case WM_NCDESTROY: {
         LRESULT result = o_wndProc ? CallWindowProcA(o_wndProc, hwnd, msg, wParam, lParam) : DefWindowProcA(hwnd, msg, wParam, lParam);
@@ -14985,8 +15631,28 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         return result;
     }
     case WM_LBUTTONDOWN:
+        if (g_config.visible && g_guiExtrasRealPing && g_realPingDrawW > 0.0f && IsGameCursorFree() &&
+            mx >= g_realPingDrawX && mx <= g_realPingDrawX + g_realPingDrawW &&
+            my >= g_realPingDrawY && my <= g_realPingDrawY + g_realPingDrawH) {
+            g_realPingDragging = true;
+            g_realPingDragOffsetX = mx - g_realPingDrawX;
+            g_realPingDragOffsetY = my - g_realPingDrawY;
+            return 0;
+        }
         if (g_config.visible && g_guiTimerEnabled && !g_guiTimerLocked && !g_guiTimerCrosshairMode &&
-            g_timerActive && g_screenW > 0 && !timerDisplay.empty()) {
+            g_timerActive && g_screenW > 0 && g_screenH > 0 && IsOnScreenTimerVisible()) {
+            // Only a click needs the timer's on-screen box. Computing it for
+            // every message formatted the timer text at the mouse's polling
+            // rate on the game thread.
+            const std::string timerDisplay = FormatTimerText(GetDecimalSeconds());
+            float posX = 0.0f;
+            float posY = 0.0f;
+            float textW = 0.0f;
+            float textH = 0.0f;
+            float ps = 0.0f;
+            GetTimerDrawMetrics(g_screenW, g_screenH, timerDisplay, posX, posY, textW, textH, ps);
+            const float handleSize = ps * 6.0f;
+            const float hx = posX + textW, hy = posY + textH;
             if (mx >= hx - handleSize && mx <= hx + handleSize &&
                 my >= hy - handleSize && my <= hy + handleSize) {
                 s_resizing = true;
@@ -15005,6 +15671,14 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
         break;
     case WM_MOUSEMOVE:
+        if (g_realPingDragging) {
+            RECT client = {};
+            if (GetClientRect(hwnd, &client) && client.right > 0 && client.bottom > 0) {
+                g_realPingXPct = ClampFloat((mx - g_realPingDragOffsetX) / client.right, 0.0f, 1.0f);
+                g_realPingYPct = ClampFloat((my - g_realPingDragOffsetY) / client.bottom, 0.0f, 1.0f);
+            }
+            return 0;
+        }
         if (s_resizing) {
             float dx = mx - g_config.GetX(g_screenW), dy = my - g_config.GetY(g_screenH);
             float newDist = sqrtf(dx * dx + dy * dy);
@@ -15019,6 +15693,11 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
         break;
     case WM_LBUTTONUP:
+        if (g_realPingDragging) {
+            g_realPingDragging = false;
+            SaveToolSettings();
+            return 0;
+        }
         if (s_resizing || g_config.dragging) {
             s_resizing = false; g_config.dragging = false;
             g_config.Save(kTimerOverlayConfigPath);
@@ -15071,10 +15750,14 @@ void EnsureWndProcHooked(HWND candidateHwnd) {
         g_hookedHwnd = hwnd;
     }
     else {
+        // This runs every few milliseconds. When another subclass sits on top
+        // of ours it logged a line each time, so log only when that changes.
+        static WNDPROC s_lastLoggedForeignProc = nullptr;
         WNDPROC cur = (WNDPROC)GetWindowLongPtrA(hwnd, GWLP_WNDPROC);
-        if (cur != HookedWndProc) {
+        if (cur != HookedWndProc && cur != s_lastLoggedForeignProc) {
             DebugLog("EnsureWndProcHooked skipping same-hwnd reattach hwnd=%p currentWndProc=%p savedWndProc=%p", hwnd, cur, o_wndProc);
         }
+        s_lastLoggedForeignProc = cur != HookedWndProc ? cur : nullptr;
     }
 
 }
@@ -15245,6 +15928,13 @@ static RECT g_extrasExpandRect = {};
 static RECT g_extrasWheatToggleRect = {};
 static RECT g_extrasBeaconToggleRect = {};
 static RECT g_extrasScoreboardToggleRect = {};
+static RECT g_extrasRealPingToggleRect = {};
+static RECT g_realPingShowRects[3] = {};
+static RECT g_realPingColourRects[REAL_PING_COLOUR_OPTION_COUNT] = {};
+static RECT g_realPingSizeRects[REAL_PING_SIZE_OPTION_COUNT] = {};
+static RECT g_realPingDetailsRect = {};
+static RECT g_realPingBackgroundRect = {};
+static RECT g_realPingResetRect = {};
 static RECT g_mutedUtilitiesCard = {};
 static RECT g_mutedUtilitiesExpandRect = {};
 static RECT g_mutedVoiceToggleRect = {};
@@ -15484,7 +16174,7 @@ constexpr int kGuiPerspectiveExpandedHeight = 128;
 constexpr int kGuiTimerExpandedHeight = 398;
 constexpr int kGuiSpeedExpandedHeight = 206;
 constexpr int kGuiPublicHelpersExpandedHeight = 180;
-constexpr int kGuiExtrasExpandedHeight = 174;
+constexpr int kGuiExtrasExpandedHeight = 206;
 constexpr int kGuiMutedUtilitiesExpandedHeight = 380;
 constexpr int kGuiSoundPickerRowHeight = 48;
 constexpr int kGuiSoundPickerRowGap = 8;
@@ -15502,6 +16192,120 @@ constexpr int kGuiWindowButtonH = 26;
 
 void RequestGuiRepaint() {
     if (g_guiHwnd) InvalidateRect(g_guiHwnd, NULL, FALSE);
+}
+
+// The animated themes repaint the whole panel every timer tick. Nobody sees
+// those frames while the panel is minimised or the game (or any other window
+// in front) covers all of it, so the timer skips them then and repaints once
+// the panel shows again.
+bool g_guiRepaintSkippedWhileHidden = false;
+
+RECT GetVisibleWindowBounds(HWND hwnd) {
+    RECT bounds = {};
+    // Windows 10 and 11 frames have invisible resize borders that
+    // GetWindowRect includes; DWM reports the part actually drawn.
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds)))) {
+        GetWindowRect(hwnd, &bounds);
+    }
+    return bounds;
+}
+
+bool IsGuiWindowFullyHidden(HWND hwnd) {
+    if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return true;
+    if (GetWindowLongPtrA(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) return false;
+
+    HWND foreground = GetForegroundWindow();
+    if (!foreground || foreground == hwnd || !IsWindowVisible(foreground) || IsIconic(foreground)) return false;
+    if (GetWindowLongPtrA(foreground, GWL_EXSTYLE) & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(foreground, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
+
+    RECT gui = {};
+    if (!GetWindowRect(hwnd, &gui)) return false;
+    RECT cover = GetVisibleWindowBounds(foreground);
+    if (gui.left < cover.left || gui.top < cover.top || gui.right > cover.right || gui.bottom > cover.bottom) return false;
+
+    // The foreground window must also be above the panel: clicking the
+    // desktop makes it the foreground window, but it stays at the bottom.
+    int steps = 0;
+    for (HWND above = GetWindow(hwnd, GW_HWNDPREV); above && steps < 1024;
+        above = GetWindow(above, GW_HWNDPREV), ++steps) {
+        if (above == foreground) return true;
+    }
+    return false;
+}
+
+// The paint handler's back buffer and fonts, kept between paints instead of
+// being created and destroyed 60 times a second. The buffer is rebuilt when
+// the panel changes size; everything is freed when the panel closes.
+HDC g_guiBackBufferDC = nullptr;
+HBITMAP g_guiBackBufferBitmap = nullptr;
+HGDIOBJ g_guiBackBufferOldBitmap = nullptr;
+int g_guiBackBufferW = 0;
+int g_guiBackBufferH = 0;
+HFONT g_guiTitleFont = nullptr;
+HFONT g_guiSectionFont = nullptr;
+HFONT g_guiBodyFont = nullptr;
+HFONT g_guiMetaFont = nullptr;
+
+void ReleaseGuiBackBuffer() {
+    if (g_guiBackBufferDC) {
+        if (g_guiBackBufferOldBitmap) SelectObject(g_guiBackBufferDC, g_guiBackBufferOldBitmap);
+        DeleteDC(g_guiBackBufferDC);
+    }
+    if (g_guiBackBufferBitmap) DeleteObject(g_guiBackBufferBitmap);
+    g_guiBackBufferDC = nullptr;
+    g_guiBackBufferBitmap = nullptr;
+    g_guiBackBufferOldBitmap = nullptr;
+    g_guiBackBufferW = 0;
+    g_guiBackBufferH = 0;
+}
+
+void ReleaseGuiPaintResources() {
+    ReleaseGuiBackBuffer();
+    HFONT* fonts[] = { &g_guiTitleFont, &g_guiSectionFont, &g_guiBodyFont, &g_guiMetaFont };
+    for (HFONT* font : fonts) {
+        if (*font) DeleteObject(*font);
+        *font = nullptr;
+    }
+}
+
+HDC AcquireGuiBackBuffer(HDC windowDC, int width, int height) {
+    if (width < 1) width = 1;
+    if (height < 1) height = 1;
+    if (g_guiBackBufferDC && (width != g_guiBackBufferW || height != g_guiBackBufferH)) ReleaseGuiBackBuffer();
+    if (!g_guiBackBufferDC) {
+        HDC dc = CreateCompatibleDC(windowDC);
+        HBITMAP bitmap = dc ? CreateCompatibleBitmap(windowDC, width, height) : nullptr;
+        if (!dc || !bitmap) {
+            if (bitmap) DeleteObject(bitmap);
+            if (dc) DeleteDC(dc);
+            return nullptr;
+        }
+        g_guiBackBufferOldBitmap = SelectObject(dc, bitmap);
+        g_guiBackBufferDC = dc;
+        g_guiBackBufferBitmap = bitmap;
+        g_guiBackBufferW = width;
+        g_guiBackBufferH = height;
+    }
+
+    if (!g_guiTitleFont) {
+        g_guiTitleFont = CreateFontA(-28, 0, 0, 0, 700, 0, 0, 0, ANSI_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Bahnschrift SemiBold");
+    }
+    if (!g_guiSectionFont) {
+        g_guiSectionFont = CreateFontA(-18, 0, 0, 0, 700, 0, 0, 0, ANSI_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Bahnschrift SemiBold");
+    }
+    if (!g_guiBodyFont) {
+        g_guiBodyFont = CreateFontA(-15, 0, 0, 0, 500, 0, 0, 0, ANSI_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI Semibold");
+    }
+    if (!g_guiMetaFont) {
+        g_guiMetaFont = CreateFontA(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, ANSI_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+    }
+    return g_guiBackBufferDC;
 }
 
 RECT MakeRectWH(int left, int top, int width, int height) {
@@ -16814,6 +17618,11 @@ int GetTimerExpandedHeight() {
             TIMER_NAMETAG_POSITION_PREFIX ? 40 : 0);
 }
 
+// The Real Ping options only show (and take room) while Real Ping is on.
+int GetExtrasExpandedHeight() {
+    return kGuiExtrasExpandedHeight + (g_guiExtrasRealPing ? 232 : 0);
+}
+
 int GetPublicHelpersExpandedHeight() {
     return kGuiPublicHelpersExpandedHeight +
         (g_guiPublicWinsPosition == PUBLIC_WINS_POSITION_PREFIX ? 40 : 0);
@@ -16864,7 +17673,7 @@ bool UpdateGuiAnimations() {
     dirty |= UpdateGuiCardAnimation(g_timerCardAnim, GetTimerExpandedHeight(), deltaSeconds);
     dirty |= UpdateGuiCardAnimation(g_speedSlownessCardAnim, kGuiSpeedExpandedHeight, deltaSeconds);
     dirty |= UpdateGuiCardAnimation(g_publicHelpersCardAnim, GetPublicHelpersExpandedHeight(), deltaSeconds);
-    dirty |= UpdateGuiCardAnimation(g_extrasCardAnim, kGuiExtrasExpandedHeight, deltaSeconds);
+    dirty |= UpdateGuiCardAnimation(g_extrasCardAnim, GetExtrasExpandedHeight(), deltaSeconds);
     dirty |= UpdateGuiCardAnimation(g_mutedUtilitiesCardAnim, kGuiMutedUtilitiesExpandedHeight, deltaSeconds);
     return dirty;
 }
@@ -16898,7 +17707,7 @@ void LayoutGuiControls(int clientW, int clientH) {
     EnsureGuiCardAnimationInitialized(g_timerCardAnim, GetTimerExpandedHeight());
     EnsureGuiCardAnimationInitialized(g_speedSlownessCardAnim, kGuiSpeedExpandedHeight);
     EnsureGuiCardAnimationInitialized(g_publicHelpersCardAnim, GetPublicHelpersExpandedHeight());
-    EnsureGuiCardAnimationInitialized(g_extrasCardAnim, kGuiExtrasExpandedHeight);
+    EnsureGuiCardAnimationInitialized(g_extrasCardAnim, GetExtrasExpandedHeight());
     EnsureGuiCardAnimationInitialized(g_mutedUtilitiesCardAnim, kGuiMutedUtilitiesExpandedHeight);
 
     int y = 76 - g_guiMainScroll;
@@ -17029,12 +17838,33 @@ void LayoutGuiControls(int clientW, int clientH) {
 
     y += mutedUtilitiesHeight + kGuiCardGap;
 
-    int extrasHeight = GetAnimatedCardHeight(g_extrasCardAnim, kGuiExtrasExpandedHeight);
+    int extrasHeight = GetAnimatedCardHeight(g_extrasCardAnim, GetExtrasExpandedHeight());
     g_extrasCard = MakeRectWH(margin, y, cardW, extrasHeight);
     g_extrasExpandRect = MakeRectWH(g_extrasCard.right - headerRightPad - expandW, g_extrasCard.top + expandTop, expandW, expandH);
     g_extrasWheatToggleRect = MakeRectWH(g_extrasCard.right - 64, g_extrasCard.top + 68, 46, 24);
     g_extrasBeaconToggleRect = MakeRectWH(g_extrasCard.right - 64, g_extrasCard.top + 100, 46, 24);
     g_extrasScoreboardToggleRect = MakeRectWH(g_extrasCard.right - 64, g_extrasCard.top + 132, 46, 24);
+    g_extrasRealPingToggleRect = MakeRectWH(g_extrasCard.right - 64, g_extrasCard.top + 164, 46, 24);
+    {
+        // Real Ping options: rows of chips right-aligned after an 80px label, then two checkboxes and a reset button.
+        const int labelW = 80;
+        const int chipGap = 8;
+        auto layoutChips = [&](RECT* rects, int count, int top) {
+            int avail = cardW - 36 - labelW - chipGap * (count - 1);
+            int chipW = count > 0 ? min(92, max(40, avail / count)) : 0;
+            int x = g_extrasCard.right - 18 - chipW * count - chipGap * (count - 1);
+            for (int i = 0; i < count; i++) {
+                rects[i] = g_guiExtrasRealPing ? MakeRectWH(x, g_extrasCard.top + top, chipW, 30) : RECT{};
+                x += chipW + chipGap;
+            }
+        };
+        layoutChips(g_realPingShowRects, 3, 202);
+        layoutChips(g_realPingColourRects, REAL_PING_COLOUR_OPTION_COUNT, 240);
+        layoutChips(g_realPingSizeRects, REAL_PING_SIZE_OPTION_COUNT, 278);
+        g_realPingDetailsRect = g_guiExtrasRealPing ? MakeRectWH(g_extrasCard.right - 40, g_extrasCard.top + 322, 22, 22) : RECT{};
+        g_realPingBackgroundRect = g_guiExtrasRealPing ? MakeRectWH(g_extrasCard.right - 40, g_extrasCard.top + 354, 22, 22) : RECT{};
+        g_realPingResetRect = g_guiExtrasRealPing ? MakeRectWH(g_extrasCard.left + 18, g_extrasCard.top + 390, 130, 30) : RECT{};
+    }
 
     y += extrasHeight;
 
@@ -18204,7 +19034,10 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_guiLastCosmicRepaintMs = 0;
             }
             if (g_guiCurrentPage == GUI_PAGE_NUMBER_COLOUR_PICKER) repaint = true;
-            if (repaint) RequestGuiRepaint();
+            if (repaint || g_guiRepaintSkippedWhileHidden) {
+                g_guiRepaintSkippedWhileHidden = IsGuiWindowFullyHidden(hwnd);
+                if (!g_guiRepaintSkippedWhileHidden) RequestGuiRepaint();
+            }
             return 0;
         }
         break;
@@ -18237,9 +19070,15 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         LayoutGuiControls(rc.right, rc.bottom);
         const int legacyBodyShift = kGuiCardHeaderHeight - 48;
 
-        HDC memDC = CreateCompatibleDC(hdc);
-        HBITMAP memBmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-        HGDIOBJ oldBmp = SelectObject(memDC, memBmp);
+        HDC memDC = AcquireGuiBackBuffer(hdc, rc.right, rc.bottom);
+        if (!memDC) {
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        // The buffer is reused, so start each paint from the same state a new
+        // one had: default DC settings (restored below) and black pixels.
+        const int paintSavedDc = SaveDC(memDC);
+        PatBlt(memDC, 0, 0, rc.right, rc.bottom, BLACKNESS);
 
         DrawGuiBackground(memDC, rc);
 
@@ -18278,14 +19117,10 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         SetBkMode(memDC, TRANSPARENT);
 
-        HFONT titleFont = CreateFontA(-28, 0, 0, 0, 700, 0, 0, 0, ANSI_CHARSET,
-            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Bahnschrift SemiBold");
-        HFONT sectionFont = CreateFontA(-18, 0, 0, 0, 700, 0, 0, 0, ANSI_CHARSET,
-            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Bahnschrift SemiBold");
-        HFONT bodyFont = CreateFontA(-15, 0, 0, 0, 500, 0, 0, 0, ANSI_CHARSET,
-            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI Semibold");
-        HFONT metaFont = CreateFontA(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, ANSI_CHARSET,
-            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+        HFONT titleFont = g_guiTitleFont;
+        HFONT sectionFont = g_guiSectionFont;
+        HFONT bodyFont = g_guiBodyFont;
+        HFONT metaFont = g_guiMetaFont;
 
         HGDIOBJ oldFont = SelectObject(memDC, titleFont);
         DrawTextLine(memDC, MakeRectWH(20, 12, g_headerThemeRect.left - 40, 36), "TagEssentials", kGuiText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -18465,9 +19300,44 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 DrawTextLine(memDC, MakeRectWH(g_extrasCard.left + 18, g_extrasWheatToggleRect.top - 2, g_extrasCard.right - g_extrasCard.left - 100, 20), "Force wheat stage 0", kGuiText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 DrawTextLine(memDC, MakeRectWH(g_extrasCard.left + 18, g_extrasBeaconToggleRect.top - 2, g_extrasCard.right - g_extrasCard.left - 100, 20), "Hide beacon beams", kGuiText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 DrawTextLine(memDC, MakeRectWH(g_extrasCard.left + 18, g_extrasScoreboardToggleRect.top - 2, g_extrasCard.right - g_extrasCard.left - 100, 20), "Hide Tag Scoreboard", kGuiText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                DrawTextLine(memDC, MakeRectWH(g_extrasCard.left + 18, g_extrasRealPingToggleRect.top - 2, g_extrasCard.right - g_extrasCard.left - 100, 20), "Real Ping", kGuiText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 DrawToggleSwitch(memDC, g_extrasWheatToggleRect, g_guiExtrasForceWheatStage1);
                 DrawToggleSwitch(memDC, g_extrasBeaconToggleRect, g_guiExtrasHideBeaconBeams);
                 DrawToggleSwitch(memDC, g_extrasScoreboardToggleRect, g_guiExtrasDisableTagScoreboard);
+                DrawToggleSwitch(memDC, g_extrasRealPingToggleRect, g_guiExtrasRealPing);
+
+                if (g_guiExtrasRealPing) {
+                    static const char* kShowLabels[3] = { "Median", "Average", "Last hit" };
+                    static const char* kColourLabels[REAL_PING_COLOUR_OPTION_COUNT] = { "White", "Aqua", "Gold", "By ping" };
+                    static const char* kSizeLabels[REAL_PING_SIZE_OPTION_COUNT] = { "Small", "Medium", "Large" };
+                    auto drawRowLabel = [&](const RECT& anchor, const char* text) {
+                        SelectObject(memDC, metaFont);
+                        DrawTextLine(memDC, MakeRectWH(g_extrasCard.left + 18, anchor.top + 7, 80, 16), text, kGuiMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                        SelectObject(memDC, bodyFont);
+                    };
+                    drawRowLabel(g_realPingShowRects[0], "Show");
+                    for (int i = 0; i < 3; i++) DrawButtonChip(memDC, g_realPingShowRects[i], kShowLabels[i], g_guiRealPingShow == i, i == 2);
+                    drawRowLabel(g_realPingColourRects[0], "Colour");
+                    for (int i = 0; i < REAL_PING_COLOUR_OPTION_COUNT; i++)
+                        DrawButtonChip(memDC, g_realPingColourRects[i], kColourLabels[i], g_guiRealPingColour == i, i == REAL_PING_COLOUR_OPTION_COUNT - 1);
+                    drawRowLabel(g_realPingSizeRects[0], "Size");
+                    for (int i = 0; i < REAL_PING_SIZE_OPTION_COUNT; i++)
+                        DrawButtonChip(memDC, g_realPingSizeRects[i], kSizeLabels[i], g_guiRealPingSize == i, i == REAL_PING_SIZE_OPTION_COUNT - 1);
+
+                    DrawTextLine(memDC, MakeRectWH(g_extrasCard.left + 18, g_realPingDetailsRect.top + 1, g_extrasCard.right - g_extrasCard.left - 82, 20),
+                        "Show average / min / max line", kGuiText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    DrawCheckbox(memDC, g_realPingDetailsRect, g_guiRealPingDetails);
+                    DrawTextLine(memDC, MakeRectWH(g_extrasCard.left + 18, g_realPingBackgroundRect.top + 1, g_extrasCard.right - g_extrasCard.left - 82, 20),
+                        "Dark background", kGuiText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    DrawCheckbox(memDC, g_realPingBackgroundRect, g_guiRealPingBackground);
+
+                    DrawButtonChip(memDC, g_realPingResetRect, "Reset position", false, false);
+                    SelectObject(memDC, metaFont);
+                    DrawTextLine(memDC, MakeRectWH(g_realPingResetRect.right + 12, g_realPingResetRect.top + 7,
+                        g_extrasCard.right - g_realPingResetRect.right - 30, 16),
+                        "Move it: open chat in game and drag it", kGuiMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    SelectObject(memDC, bodyFont);
+                }
 
                 RestoreDC(memDC, savedDc);
             }
@@ -18544,15 +19414,9 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         SelectObject(memDC, oldFont);
-        DeleteObject(metaFont);
-        DeleteObject(bodyFont);
-        DeleteObject(sectionFont);
-        DeleteObject(titleFont);
 
         BitBlt(hdc, 0, 0, rc.right, rc.bottom, memDC, 0, 0, SRCCOPY);
-        SelectObject(memDC, oldBmp);
-        DeleteObject(memBmp);
-        DeleteDC(memDC);
+        RestoreDC(memDC, paintSavedDc);
 
         EndPaint(hwnd, &ps);
         return 0;
@@ -18841,6 +19705,49 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SaveToolSettings();
             RequestGuiRepaint();
             return 0;
+        }
+        if (PointInVisibleCardRect(g_extrasCard, g_extrasRealPingToggleRect, x, y)) {
+            g_guiBindCapture = GUI_BIND_NONE;
+            g_guiExtrasRealPing = !g_guiExtrasRealPing;
+            DebugLog("GUI extras real_ping toggled=%d", g_guiExtrasRealPing ? 1 : 0);
+            SaveToolSettings();
+            RequestGuiRepaint();
+            return 0;
+        }
+        if (g_guiExtrasRealPing) {
+            auto pickChip = [&](RECT* rects, int count, int& value) {
+                for (int i = 0; i < count; i++) {
+                    if (PointInVisibleCardRect(g_extrasCard, rects[i], x, y)) {
+                        value = i;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            bool changed = pickChip(g_realPingShowRects, 3, g_guiRealPingShow) ||
+                pickChip(g_realPingColourRects, REAL_PING_COLOUR_OPTION_COUNT, g_guiRealPingColour) ||
+                pickChip(g_realPingSizeRects, REAL_PING_SIZE_OPTION_COUNT, g_guiRealPingSize);
+            if (!changed && PointInVisibleCardRect(g_extrasCard, g_realPingDetailsRect, x, y)) {
+                g_guiRealPingDetails = !g_guiRealPingDetails;
+                changed = true;
+            }
+            if (!changed && PointInVisibleCardRect(g_extrasCard, g_realPingBackgroundRect, x, y)) {
+                g_guiRealPingBackground = !g_guiRealPingBackground;
+                changed = true;
+            }
+            if (!changed && PointInVisibleCardRect(g_extrasCard, g_realPingResetRect, x, y)) {
+                g_realPingXPct = 0.005f;
+                g_realPingYPct = 0.01f;
+                changed = true;
+            }
+            if (changed) {
+                g_guiBindCapture = GUI_BIND_NONE;
+                DebugLog("GUI real_ping options show=%d colour=%d size=%d details=%d background=%d",
+                    g_guiRealPingShow, g_guiRealPingColour, g_guiRealPingSize, g_guiRealPingDetails ? 1 : 0, g_guiRealPingBackground ? 1 : 0);
+                SaveToolSettings();
+                RequestGuiRepaint();
+                return 0;
+            }
         }
         if (PointInVisibleCardRect(g_mutedUtilitiesCard, g_mutedVoiceToggleRect, x, y)) {
             g_guiBindCapture = GUI_BIND_NONE;
@@ -19266,6 +20173,8 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             RequestModuleUnload("gui_destroy");
         }
         KillTimer(hwnd, kGuiAnimationTimerId);
+        ReleaseGuiPaintResources();
+        g_guiRepaintSkippedWhileHidden = false;
         g_guiHwnd = nullptr;
         g_guiLastAnimationTickMs = 0;
         g_guiLastCosmicRepaintMs = 0;
@@ -19292,6 +20201,13 @@ DWORD WINAPI GuiThread(LPVOID) {
         GetSystemMetrics(SM_CYSMICON),
         LR_DEFAULTCOLOR | LR_SHARED));
 
+    // A window class outlives the DLL that registered it. If a reinjected copy loads at the same address it gets
+    // the same hInstance, RegisterClassExA fails with "class already exists", and CreateWindowExA would use the
+    // old class whose window procedure address points into the middle of this (different) build's code.
+    // So drop any class left by an earlier copy, register fresh, and fall back to a name nobody else used.
+    char guiClassName[64] = "TagEssentialsGuiWnd";
+    UnregisterClassA(guiClassName, guiModuleHandle);
+
     WNDCLASSEXA wc = {};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = GuiWndProc;
@@ -19299,8 +20215,17 @@ DWORD WINAPI GuiThread(LPVOID) {
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.hIcon = largeIcon;
     wc.hIconSm = smallIcon ? smallIcon : largeIcon;
-    wc.lpszClassName = "TagEssentialsGuiWnd";
-    RegisterClassExA(&wc);
+    wc.lpszClassName = guiClassName;
+    if (!RegisterClassExA(&wc)) {
+        DWORD registerError = GetLastError();
+        sprintf_s(guiClassName, "TagEssentialsGuiWnd_%llX_%llX",
+            (unsigned long long)GetTickCount64(), (unsigned long long)(ULONG_PTR)&GuiWndProc);
+        wc.lpszClassName = guiClassName;
+        ATOM fallbackAtom = RegisterClassExA(&wc);
+        DebugLog("GUI window class register failed error=%lu; fallback class=%s atom=%u",
+            registerError, guiClassName, (unsigned)fallbackAtom);
+        if (!fallbackAtom) return 0;
+    }
 
     HRESULT coInitHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     bool shouldUninitializeCom = SUCCEEDED(coInitHr);
@@ -19311,7 +20236,7 @@ DWORD WINAPI GuiThread(LPVOID) {
     const int windowW = 620;
     const int windowH = 900;
 
-    g_guiHwnd = CreateWindowExA(exStyle, "TagEssentialsGuiWnd", "TagEssentials",
+    g_guiHwnd = CreateWindowExA(exStyle, guiClassName, "TagEssentials",
         style, CW_USEDEFAULT, CW_USEDEFAULT,
         windowW, windowH,
         NULL, NULL, wc.hInstance, NULL);
@@ -19319,6 +20244,7 @@ DWORD WINAPI GuiThread(LPVOID) {
     if (!g_guiHwnd) {
         ReleaseCosmicImageAssets();
         if (shouldUninitializeCom) CoUninitialize();
+        UnregisterClassA(guiClassName, guiModuleHandle);
         return 0;
     }
 
@@ -19348,6 +20274,12 @@ DWORD WINAPI GuiThread(LPVOID) {
 
     ReleaseCosmicImageAssets();
     if (shouldUninitializeCom) CoUninitialize();
+    // The window is gone by now; make sure the class (and its window procedure pointer) goes with this DLL.
+    HWND leftover = g_guiHwnd;
+    if (leftover && IsWindow(leftover)) DestroyWindow(leftover);
+    if (!UnregisterClassA(guiClassName, guiModuleHandle)) {
+        DebugLog("GUI window class unregister failed class=%s error=%lu", guiClassName, GetLastError());
+    }
     return 0;
 }
 
@@ -19576,6 +20508,24 @@ void ShutdownInjectedJavaCallbacks() {
     DebugLog("Injected Java native bindings and JVMTI callbacks disabled");
 }
 
+// The main loop wakes about every millisecond for the End key and Snaplook.
+// Reading the scoreboard walks every team and member over JNI, and the game
+// thread only applies scoreboard packets once per frame, so the game-state
+// block runs every few milliseconds instead of on every pass. Uses QPC because
+// GetTickCount64 only advances in ~15.6 ms steps.
+constexpr LONGLONG kGameStatePollIntervalUs = 5000;
+
+bool IsGameStatePollDue() {
+    static LONGLONG s_lastPollTicks = 0;
+    if (g_perfFreq.QuadPart <= 0) return true;
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    const LONGLONG intervalTicks = g_perfFreq.QuadPart * kGameStatePollIntervalUs / 1000000;
+    if (s_lastPollTicks != 0 && now.QuadPart - s_lastPollTicks < intervalTicks) return false;
+    s_lastPollTicks = now.QuadPart;
+    return true;
+}
+
 DWORD WINAPI MainThread(LPVOID lpParam) {
     QueryPerformanceFrequency(&g_perfFreq);
     Sleep(3000);
@@ -19698,7 +20648,7 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
         hookCheckCounter++;
         if (hookCheckCounter >= 10) { hookCheckCounter = 0; EnsureWndProcHooked(); }
 
-        if (g_env) {
+        if (g_env && IsGameStatePollDue()) {
             ULONGLONG nowMs = GetTickCount64();
             bool inTntTagGame = false;
             bool inHypixelTntTagGame = false;
@@ -19984,6 +20934,7 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
 
             PollSpeedSlownessChatAlerts(g_guiSpeedSlownessEnabled);
             FlushMutedVoiceLocalChatQueue(g_env);
+            PollRealPing(g_env, nowMs);
         }
         Sleep(1);
     }
@@ -20047,6 +20998,7 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
         DebugLog("DLL retained: worker shutdown or crosshair pointer restoration was not confirmed");
         return 0;
     }
+    CloseDebugLogFileForUnload();
     FreeLibraryAndExitThread((HMODULE)lpParam, 0);
     return 0;
 }

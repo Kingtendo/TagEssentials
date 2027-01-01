@@ -105,6 +105,31 @@ private:
             (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
     }
 
+    static bool FileContentEquals(const std::wstring& path, const void* bytes, DWORD byteCount) {
+        HANDLE fileHandle = CreateFileW(
+            path.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (fileHandle == INVALID_HANDLE_VALUE) return false;
+
+        LARGE_INTEGER fileSize = {};
+        bool equal = GetFileSizeEx(fileHandle, &fileSize) && fileSize.QuadPart == (LONGLONG)byteCount;
+        if (equal) {
+            std::vector<BYTE> existing(byteCount);
+            DWORD bytesRead = 0;
+            equal = byteCount == 0 ||
+                (ReadFile(fileHandle, existing.data(), byteCount, &bytesRead, nullptr) &&
+                    bytesRead == byteCount &&
+                    std::memcmp(existing.data(), bytes, byteCount) == 0);
+        }
+        CloseHandle(fileHandle);
+        return equal;
+    }
+
     static bool EnsureDirectoryTree(const std::wstring& path) {
         if (path.empty()) return false;
 
@@ -512,7 +537,6 @@ private:
         if (!HasResource(IDR_TAGESSENTIALS_PUBLIC_HELPERS)) return true;
 
         std::wstring configPath = runtimeDir + L"\\public_helpers_server.txt";
-        if (FileExists(configPath)) return true;
 
         const void* bytes = nullptr;
         DWORD size = 0;
@@ -524,6 +548,10 @@ private:
             true)) {
             return false;
         }
+
+        // Always resync with the embedded copy: the runtime folder is reused across
+        // releases, so keeping an existing file would pin users to an old server address.
+        if (FileExists(configPath) && FileContentEquals(configPath, bytes, size)) return true;
         return WriteBytesToFile(configPath, bytes, size, L"Public Helpers configuration");
     }
 
