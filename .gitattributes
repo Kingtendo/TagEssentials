@@ -9,4 +9,5 @@
 *.ps1 text eol=crlf
 
 TagEssentialsMod/LunarMappings.generated.h linguist-generated=true
+TagEssentialsMod/CheatBreakerMappings.generated.h linguist-generated=true
 third_party/** linguist-vendored=true

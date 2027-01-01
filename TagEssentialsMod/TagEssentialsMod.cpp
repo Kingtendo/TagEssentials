@@ -35,6 +35,7 @@
 #include <deque>
 #include "LunarMappings.generated.h"
 #include "OrnitheMappings.generated.h"
+#include "CheatBreakerMappings.generated.h"
 #include "resource.h"
 
 #pragma comment(lib, "opengl32.lib")
@@ -599,6 +600,10 @@ std::unordered_map<std::string, PublicWinsCachedTabNameState> g_publicWinsCached
 // Snaplook state
 bool g_snaplookActive = false;
 int  g_snaplookSavedPerspective = 0;
+// CheatBreaker only, see UpdateSnaplook.
+int  g_snaplookIdlePerspective = -1;
+ULONGLONG g_snaplookIdleSampleMs = 0;
+ULONGLONG g_snaplookSettleUntilMs = 0;
 volatile LONG g_perspectiveRefreshPending = 0;
 volatile LONG g_perspectiveRenderingSyncedValue = -1;
 
@@ -3529,7 +3534,11 @@ enum class MinecraftClientProfile {
     BadlionObfuscated,
     LunarNamed,
     // Fabric clients on Ornithe (One Client): Calamus gen2 intermediary names.
-    OrnitheIntermediary
+    OrnitheIntermediary,
+    // CheatBreaker: names of its own, with one table per known client build.
+    CheatBreakerObfuscated,
+    // CheatBreaker, but a build (or Minecraft version) without a name table.
+    CheatBreakerUnsupported
 };
 
 MinecraftClientProfile g_minecraftClientProfile = MinecraftClientProfile::Unknown;
@@ -3543,23 +3552,18 @@ bool IsOrnitheClient() {
     return g_minecraftClientProfile == MinecraftClientProfile::OrnitheIntermediary;
 }
 
+bool IsCheatBreakerClient() {
+    return g_minecraftClientProfile == MinecraftClientProfile::CheatBreakerObfuscated;
+}
+
 // Any client whose runtime names differ from the obfuscated names the mod is
 // written against, so lookups and class patches go through a name table.
 bool IsRemappedClient() {
-    return IsLunarNamedClient() || IsOrnitheClient();
+    return IsLunarNamedClient() || IsOrnitheClient() || IsCheatBreakerClient();
 }
 
 template <typename T, size_t N>
 constexpr size_t MappingCount(const T (&)[N]) { return N; }
-
-struct RuntimeNameTables {
-    const ClassNameMapping* classes;
-    size_t classCount;
-    const FieldNameMapping* fields;
-    size_t fieldCount;
-    const MethodNameMapping* methods;
-    size_t methodCount;
-};
 
 const RuntimeNameTables kLunarNameTables = {
     kLunarClassNameMappings, MappingCount(kLunarClassNameMappings),
@@ -3573,7 +3577,11 @@ const RuntimeNameTables kOrnitheNameTables = {
     kOrnitheMethodNameMappings, MappingCount(kOrnitheMethodNameMappings)
 };
 
+// The running CheatBreaker build, once DetectCheatBreakerBuild finds it.
+const CheatBreakerBuild* g_cheatBreakerBuild = nullptr;
+
 const RuntimeNameTables& GetRuntimeNameTables() {
+    if (g_cheatBreakerBuild) return g_cheatBreakerBuild->names;
     return IsOrnitheClient() ? kOrnitheNameTables : kLunarNameTables;
 }
 
@@ -3948,6 +3956,46 @@ bool HasStaticMethod(JNIEnv* env, jclass targetClass, const char* name, const ch
     return method != nullptr;
 }
 
+// CheatBreaker runs the game on its own Java runtime, under %APPDATA%\CheatBreaker.
+bool IsCheatBreakerProcess() {
+    wchar_t path[MAX_PATH] = {};
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return false;
+    std::wstring lowerPath(path, length);
+    std::transform(lowerPath.begin(), lowerPath.end(), lowerPath.begin(),
+        [](wchar_t ch) { return (wchar_t)towlower(ch); });
+    return lowerPath.find(L"\\cheatbreaker\\") != std::wstring::npos;
+}
+
+// A build is recognised by its own name for Minecraft and its static getter.
+const CheatBreakerBuild* DetectCheatBreakerBuild(JNIEnv* env) {
+    for (const CheatBreakerBuild& build : kCheatBreakerBuilds) {
+        const char* minecraftName = nullptr;
+        for (size_t index = 0; index < build.names.classCount; ++index) {
+            if (strcmp(build.names.classes[index].obfuscated, "ave") == 0) {
+                minecraftName = build.names.classes[index].named;
+                break;
+            }
+        }
+        const char* getterName = nullptr;
+        for (size_t index = 0; index < build.names.methodCount; ++index) {
+            const MethodNameMapping& entry = build.names.methods[index];
+            if (minecraftName && strcmp(entry.owner, minecraftName) == 0 &&
+                strcmp(entry.obfuscated, "A") == 0 && strcmp(entry.descriptor, "()Lave;") == 0) {
+                getterName = entry.named;
+                break;
+            }
+        }
+        jclass minecraftClass = minecraftName ? FindLoadedClassBySignature(env, minecraftName) : nullptr;
+        if (!minecraftClass) continue;
+        const std::string getterDescriptor = std::string("()L") + minecraftName + ";";
+        const bool found = HasStaticMethod(env, minecraftClass, getterName, getterDescriptor.c_str());
+        env->DeleteLocalRef(minecraftClass);
+        if (found) return &build;
+    }
+    return nullptr;
+}
+
 bool AttachToJVM() {
     jsize vmCount = 0;
     jint result = JNI_GetCreatedJavaVMs(&g_jvm, 1, &vmCount);
@@ -3957,8 +4005,15 @@ bool AttachToJVM() {
 
     // Lunar and Ornithe (One Client) both keep this readable class name; the
     // name of its static getter tells them apart. Badlion leaves it obfuscated.
-    jclass minecraftClass = FindLoadedClassBySignature(g_env, "net/minecraft/client/Minecraft");
-    if (minecraftClass) {
+    // CheatBreaker uses names of its own, so its known builds are tried first.
+    g_cheatBreakerBuild = DetectCheatBreakerBuild(g_env);
+    jclass minecraftClass = g_cheatBreakerBuild
+        ? nullptr
+        : FindLoadedClassBySignature(g_env, "net/minecraft/client/Minecraft");
+    if (g_cheatBreakerBuild) {
+        g_minecraftClientProfile = MinecraftClientProfile::CheatBreakerObfuscated;
+    }
+    else if (minecraftClass) {
         const char* ornitheGetter = FindOrnitheMinecraftGetterName();
         if (HasStaticMethod(g_env, minecraftClass, ornitheGetter, "()Lnet/minecraft/client/Minecraft;")) {
             g_minecraftClientProfile = MinecraftClientProfile::OrnitheIntermediary;
@@ -3969,14 +4024,21 @@ bool AttachToJVM() {
         }
         g_env->DeleteLocalRef(minecraftClass);
     }
+    else if (IsCheatBreakerProcess()) {
+        g_minecraftClientProfile = MinecraftClientProfile::CheatBreakerUnsupported;
+        DebugLog("Minecraft client profile=cheatbreaker-unsupported");
+        return true;
+    }
     else {
         g_minecraftClientProfile = MinecraftClientProfile::BadlionObfuscated;
     }
     DebugLog("Minecraft client profile=%s members=%s",
-        IsOrnitheClient() ? "ornithe-intermediary-1.8.9"
+        IsCheatBreakerClient() ? "cheatbreaker-1.8.9"
+            : IsOrnitheClient() ? "ornithe-intermediary-1.8.9"
             : IsLunarNamedClient() ? "lunar-named-1.8.9"
             : "badlion-obfuscated-1.8.9",
-        IsOrnitheClient() ? "intermediary"
+        IsCheatBreakerClient() ? g_cheatBreakerBuild->id
+            : IsOrnitheClient() ? "intermediary"
             : !IsLunarNamedClient() ? "obfuscated"
             : g_lunarMemberNaming == LunarMemberNaming::Srg ? "srg"
             : g_lunarMemberNaming == LunarMemberNaming::Mcp ? "mcp"
@@ -7596,6 +7658,56 @@ bool SetPerspective(int value) {
     g_env->DeleteLocalRef(mc);
     InterlockedExchange(&g_perspectiveRefreshPending, syncedPerspective == (LONG)value ? 0 : 1);
     return true;
+}
+
+// CheatBreaker's "Drag to Look" can be on the same key as Snaplook (Left Alt).
+// It also saves the camera when the key goes down and puts it back when the key
+// comes up, so whichever of the two acts second saves the other's camera:
+// - CheatBreaker second: it saves Snaplook's camera and leaves the player in it
+//   after the release. For a short time after a release, undo that once.
+// - Snaplook second: it would save CheatBreaker's camera. Use the camera seen
+//   just before the key went down instead.
+void UpdateSnaplook(ULONGLONG nowMs) {
+    constexpr ULONGLONG kIdleSampleMs = 25;
+    constexpr ULONGLONG kSettleMs = 250;
+    const bool sharedKeyPossible = IsCheatBreakerClient();
+    const bool settling = g_snaplookSettleUntilMs != 0 && nowMs < g_snaplookSettleUntilMs;
+
+    if (IsKeybindDown(g_snaplookKeybind)) {
+        int cur = GetPerspective();
+        if (cur < 0) return;
+        if (!g_snaplookActive) {
+            // Pressed again before the last release settled: the saved camera is still the right one.
+            if (!settling) {
+                g_snaplookSavedPerspective =
+                    sharedKeyPossible && g_snaplookIdlePerspective >= 0 ? g_snaplookIdlePerspective : cur;
+            }
+            g_snaplookSettleUntilMs = 0;
+            g_snaplookActive = true;
+        }
+        if (cur != g_snaplookCameraMode) SetPerspective(g_snaplookCameraMode);
+        return;
+    }
+
+    if (g_snaplookActive) {
+        SetPerspective(g_snaplookSavedPerspective);
+        g_snaplookActive = false;
+        g_snaplookSettleUntilMs = sharedKeyPossible ? nowMs + kSettleMs : 0;
+        return;
+    }
+    if (!sharedKeyPossible) return;
+
+    if (settling) {
+        if (g_snaplookSavedPerspective != g_snaplookCameraMode && GetPerspective() == g_snaplookCameraMode) {
+            SetPerspective(g_snaplookSavedPerspective);
+            g_snaplookSettleUntilMs = 0;
+        }
+        return;
+    }
+    if (g_snaplookIdlePerspective < 0 || nowMs - g_snaplookIdleSampleMs >= kIdleSampleMs) {
+        g_snaplookIdlePerspective = GetPerspective();
+        g_snaplookIdleSampleMs = nowMs;
+    }
 }
 
 static jclass g_glContextClass = nullptr;
@@ -18434,8 +18546,9 @@ DWORD WINAPI GuiThread(LPVOID) {
 // =============================================================
 // Main thread
 // =============================================================
+// These tests also cover CheatBreaker, which uses the same remapped hooks.
 bool ConsumeLunarCompatibilitySmokeTestMarker() {
-    if (!IsLunarNamedClient()) return false;
+    if (!IsLunarNamedClient() && !IsCheatBreakerClient()) return false;
 
     wchar_t tempDirectory[MAX_PATH] = {};
     DWORD length = GetTempPathW(MAX_PATH, tempDirectory);
@@ -18449,7 +18562,7 @@ bool ConsumeLunarCompatibilitySmokeTestMarker() {
 }
 
 bool ConsumeLunarNametagTimerTestMarker() {
-    if (!IsLunarNamedClient()) return false;
+    if (!IsLunarNamedClient() && !IsCheatBreakerClient()) return false;
 
     wchar_t tempDirectory[MAX_PATH] = {};
     DWORD length = GetTempPathW(MAX_PATH, tempDirectory);
@@ -18699,6 +18812,19 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
         return 0;
     }
     DebugLog("AttachToJVM succeeded jvm=%p env=%p", g_jvm, g_env);
+    if (g_minecraftClientProfile == MinecraftClientProfile::CheatBreakerUnsupported) {
+        // Nothing is hooked yet, so leave the game exactly as it was.
+        MH_Uninitialize();
+        SetUnhandledExceptionFilter(g_prevUnhandledExceptionFilter);
+        g_jvm->DetachCurrentThread();
+        MessageBoxW(nullptr,
+            L"This CheatBreaker version is not supported yet.\n\n"
+            L"CheatBreaker uses its own internal names, and this version's names are not in "
+            L"TagEssentials yet. Only Minecraft 1.8.9 is supported, not 1.7.10.\n\n"
+            L"If the game was still starting, wait for the main menu and try again.",
+            L"TagEssentials", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+        FreeLibraryAndExitThread((HMODULE)lpParam, 0);
+    }
     InitSnaplookJNI();
     InitSpeedSlownessJNI();
     InitTntVisualJNI();
@@ -18768,25 +18894,7 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
         }
 
         // Snaplook: the camera changes while its key is held
-        if (IsPerspectiveModuleEnabled() && g_slInited && !g_slFailed) {
-            bool snaplookHeld = IsKeybindDown(g_snaplookKeybind);
-            if (snaplookHeld && !g_snaplookActive) {
-                int cur = GetPerspective();
-                if (cur >= 0) {
-                    g_snaplookSavedPerspective = cur;
-                    if (cur != g_snaplookCameraMode) SetPerspective(g_snaplookCameraMode);
-                    g_snaplookActive = true;
-                }
-            }
-            else if (!snaplookHeld && g_snaplookActive) {
-                SetPerspective(g_snaplookSavedPerspective);
-                g_snaplookActive = false;
-            }
-            else if (snaplookHeld && g_snaplookActive) {
-                int cur = GetPerspective();
-                if (cur >= 0 && cur != g_snaplookCameraMode) SetPerspective(g_snaplookCameraMode);
-            }
-        }
+        if (IsPerspectiveModuleEnabled() && g_slInited && !g_slFailed) UpdateSnaplook(GetTickCount64());
 
         hookCheckCounter++;
         if (hookCheckCounter >= 10) { hookCheckCounter = 0; EnsureWndProcHooked(); }

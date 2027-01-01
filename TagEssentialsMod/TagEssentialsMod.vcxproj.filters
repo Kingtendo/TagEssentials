@@ -17,6 +17,7 @@
     <ClInclude Include="LunarMappings.generated.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="NameMappingTypes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="OrnitheMappings.generated.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="CheatBreakerMappings.generated.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="resource.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="..\third_party\minhook\include\MinHook.h"><Filter>Third Party\MinHook</Filter></ClInclude>
   </ItemGroup>

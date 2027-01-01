@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstddef>
+
 // Row types shared by the generated runtime name tables
-// (LunarMappings.generated.h and OrnitheMappings.generated.h).
+// (LunarMappings, OrnitheMappings and CheatBreakerMappings .generated.h).
 // Every row is keyed by the obfuscated 1.8.9 name the mod is written against.
 
 struct ClassNameMapping {
@@ -25,4 +27,19 @@ struct MethodNameMapping {
     const char* descriptor;
     const char* named;
     const char* srg;
+};
+
+struct RuntimeNameTables {
+    const ClassNameMapping* classes;
+    size_t classCount;
+    const FieldNameMapping* fields;
+    size_t fieldCount;
+    const MethodNameMapping* methods;
+    size_t methodCount;
+};
+
+// CheatBreaker's names belong to one client build, so each build has a table.
+struct CheatBreakerBuild {
+    const char* id;
+    RuntimeNameTables names;
 };
